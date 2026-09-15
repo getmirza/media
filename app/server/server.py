@@ -23,11 +23,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
 
 app = app_factory.create_app(
     settings=config.Settings(),
-    # Install CORS ourselves so we can allow https://*.uln.me via regex.
     origins=[],
 )
 
-_cors_regex = os.getenv("CORS_ORIGIN_REGEX", r"https://.*\.uln\.me").strip() or None
+_cors_regex = os.getenv("CORS_ORIGIN_REGEX", r"https://getmirza\.ir").strip() or None
 _cors_origins = config.Settings().cors_origins or ["http://localhost:8000"]
 app.add_middleware(
     CORSMiddleware,
