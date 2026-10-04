@@ -136,8 +136,11 @@ class LocalStorageBackend(StorageBackend):
                 detail="File not found",
             )
 
+        # ``end`` is inclusive (HTTP Range). ``0`` is a valid end byte, so test
+        # for None rather than truthiness; default to the last byte.
         start = start or 0
-        end = end or file_path.stat().st_size
+        if end is None:
+            end = file_path.stat().st_size - 1
         chunk_size: int = kwargs.get("chunk_size", 8192)
 
         async with aiofiles.open(file_path, "rb") as f:
