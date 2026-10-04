@@ -11,6 +11,8 @@ from io import BytesIO
 # Set *before* any project import triggers the Settings singleton.
 os.environ.setdefault("DOMAIN", "test.uln.me")
 os.environ.setdefault("API_KEY", "test-key")
+# Storage keys are "<PROJECT_NAME>/<hash>"; match production (media).
+os.environ.setdefault("PROJECT_NAME", "media")
 
 import httpx
 import pytest
@@ -118,6 +120,36 @@ async def db(mongo_client: object) -> AsyncGenerator[None]:
     logging.info("Database initialized")
     yield
     logging.info("Cleaning up database")
+
+
+TEST_USER_ID = "test-user-1"
+TEST_TENANT_ID = "test-tenant"
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _fake_usso_user() -> Generator[None]:
+    """
+    Resolve the test API key locally instead of calling USSO.
+
+    The router verifies ``x-api-key`` against the live USSO ``/apikeys/verify``
+    endpoint, which unit tests cannot reach and which would reject the fake
+    ``test-key`` anyway. Requests with the test key get a fixed user; anything
+    else is unauthenticated, as in production.
+    """
+    from unittest.mock import patch
+
+    from fastapi_mongo_base.utils import usso_routes
+    from usso import UserData
+
+    from fastapi_mongo_base.utils.usso_routes import UnauthorizedError
+
+    async def get_user(self: object, request: object, **_kwargs: object) -> UserData:
+        if request.headers.get("x-api-key") == os.environ["API_KEY"]:
+            return UserData(sub=TEST_USER_ID, tenant_id=TEST_TENANT_ID)
+        raise UnauthorizedError()
+
+    with patch.object(usso_routes.AbstractTenantUSSORouter, "get_user", get_user):
+        yield
 
 
 @pytest_asyncio.fixture(scope="module")
