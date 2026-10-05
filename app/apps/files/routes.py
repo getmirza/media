@@ -51,6 +51,40 @@ async def _buffer_stream_or_none(
     return body
 
 
+PUBLIC_MAX_AGE = 3600
+PUBLIC_STALE_WHILE_REVALIDATE = 86400
+
+
+def cache_headers(file: FileMetaData) -> dict[str, str]:
+    """
+    Validators and caching policy for a file response.
+
+    Public files may be cached by shared caches (CDN/edge) and revalidated with
+    the ETag; the uid is stable but content can be replaced, so never immutable.
+    """
+    headers: dict[str, str] = {}
+    if file.filehash:
+        headers["ETag"] = f'"{file.filehash}"'
+    if file.public_permission.read:
+        headers["Cache-Control"] = (
+            f"public, max-age={PUBLIC_MAX_AGE}, "
+            f"stale-while-revalidate={PUBLIC_STALE_WHILE_REVALIDATE}"
+        )
+    else:
+        headers["Cache-Control"] = "private, no-cache"
+    return headers
+
+
+def etag_matches(request: Request, file: FileMetaData) -> bool:
+    """Return True when If-None-Match already covers the current ETag."""
+    header = request.headers.get("If-None-Match")
+    if not header or not file.filehash:
+        return False
+    current = f'"{file.filehash}"'
+    candidates = [part.strip().removeprefix("W/") for part in header.split(",")]
+    return "*" in candidates or current in candidates
+
+
 def is_service_request(request: Request) -> bool:
     """Return True when the already-authenticated request used an API key."""
     return bool(request.headers.get("x-api-key"))
@@ -317,6 +351,9 @@ class FilesRouter(usso_routes.AbstractTenantUSSORouter):
                 limit=Settings.page_max_limit,
             )
 
+        if not signed_url and etag_matches(request, file):
+            return Response(status_code=304, headers=cache_headers(file))
+
         file.access_at = datetime.now()
         await file.save()
 
@@ -377,6 +414,7 @@ class FilesRouter(usso_routes.AbstractTenantUSSORouter):
             "Accept-Ranges": "bytes",
             "Content-Disposition": f"inline; filename*=UTF-8''{quote(file.filename)}'",
             "Content-Type": file.content_type,
+            **cache_headers(file),
         }
 
         # Handle range requests vs full file requests
