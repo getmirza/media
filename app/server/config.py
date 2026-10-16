@@ -84,8 +84,9 @@ class Settings(config.Settings):
         log_config = {
             "formatters": {
                 "standard": {
-                    "format": "[{levelname} : {filename}:{lineno} : {asctime} -> {funcName:10}] {message}",  # noqa: E501
+                    "format": "[{levelname} : {filename}:{lineno} : {asctime} -> {funcName:10}] [trace={trace_id}] {message}",  # noqa: E501
                     "style": "{",
+                    "defaults": {"trace_id": "-"},
                 }
             },
             "handlers": {

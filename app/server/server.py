@@ -8,6 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi_mongo_base.core import app_factory
 
 from apps.files.routes import router as files_router
+from utils.tracing import install_tracing
 
 from . import config, db
 
@@ -25,6 +26,7 @@ app = app_factory.create_app(
     settings=config.Settings(),
     origins=[],
 )
+install_tracing(app)
 
 _cors_regex = os.getenv("CORS_ORIGIN_REGEX", r"https://getmirza\.ir").strip() or None
 _cors_origins = config.Settings().cors_origins or ["http://localhost:8000"]
