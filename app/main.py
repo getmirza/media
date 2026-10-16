@@ -46,6 +46,10 @@ async def main() -> None:
 
     # Optional: wait for server task to finish if needed
     server_task.cancel()
+    try:
+        await server_task
+    except asyncio.CancelledError:
+        pass
 
 
 if __name__ == "__main__":

@@ -190,7 +190,9 @@ async def test_change_file(
 ) -> None:
     uid = media_id
     response = await authenticated_client.put(
-        f"/f/{uid}", files={"file": ("test.txt", b"Good bye world!", "text/plain")}
+        f"/f/{uid}",
+        params={"blocking": 1},
+        files={"file": ("test.txt", b"Good bye world!", "text/plain")},
     )
     assert response.status_code == 200
     assert response.json()["filename"] == "test.txt"
