@@ -557,7 +557,7 @@ async def test_base64_upload_honours_blocking(
     response = await authenticated_client.post(
         "/f/upload/base64",
         params={"blocking": 1},
-        json={"file": f"data:text/plain;base64,{encoded}", "filename": "b.txt"},
+        json={"file": encoded, "mime_type": "text/plain", "filename": "b.txt"},
     )
 
     assert response.status_code == 200
