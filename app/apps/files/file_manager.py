@@ -428,8 +428,7 @@ class FileManager(metaclass=Singleton):
             raise
         except Exception as exc:
             logging.exception(
-                "storage write failed uid=%s key=%s size=%d duration_ms=%d "
-                "trace_id=%s",
+                "storage write failed uid=%s key=%s size=%d duration_ms=%d trace_id=%s",
                 uid,
                 key,
                 size,
@@ -625,9 +624,13 @@ class FileManager(metaclass=Singleton):
         otherwise, so dedupe writes it again instead of sharing it.
         """
         counts = {state.value: 0 for state in StorageState}
-        records = await FileMetaData.find({
-            "storage_state": StorageState.pending.value
-        }).sort([("updated_at", 1)]).limit(limit).to_list()
+        records = (
+            await FileMetaData
+            .find({"storage_state": StorageState.pending.value})
+            .sort([("updated_at", 1)])
+            .limit(limit)
+            .to_list()
+        )
         stale = [
             record
             for record in records
@@ -655,9 +658,9 @@ class FileManager(metaclass=Singleton):
             )
         return counts
 
-    async def drain_storage_writes(self, timeout: float) -> int:
+    async def drain_storage_writes(self, wait_seconds: float) -> int:
         """
-        Give running storage writes up to ``timeout`` seconds to finish.
+        Give running storage writes up to ``wait_seconds`` to finish.
 
         Returns how many were still running and got cancelled. Their records
         stay pending; the next start's reconcile settles them.
@@ -672,10 +675,10 @@ class FileManager(metaclass=Singleton):
             return 0
         logging.info(
             "shutdown: waiting up to %.1fs for %d storage writes",
-            timeout,
+            wait_seconds,
             len(running),
         )
-        _, still_running = await asyncio.wait(running, timeout=timeout)
+        _, still_running = await asyncio.wait(running, timeout=wait_seconds)
         for task in still_running:
             logging.warning(
                 "shutdown: abandoning %s; it is reconciled at the next start",

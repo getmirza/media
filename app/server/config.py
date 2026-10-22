@@ -56,9 +56,7 @@ class Settings(config.Settings):
     # Storage write durability.
     # How long an upload that matches an in-flight write (same user and
     # content) waits for that write before answering 503 storage_not_ready.
-    STORAGE_DEDUPE_WAIT_SECONDS: float = _env_seconds(
-        "STORAGE_DEDUPE_WAIT_SECONDS", 60
-    )
+    STORAGE_DEDUPE_WAIT_SECONDS: float = _env_seconds("STORAGE_DEDUPE_WAIT_SECONDS", 60)
     # A pending record with no write running in this process and no object
     # in storage is treated as a lost write after this long.
     STORAGE_PENDING_STALE_SECONDS: float = _env_seconds(

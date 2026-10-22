@@ -35,9 +35,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     closed.
     """
     async with app_factory.lifespan(app=app, settings=config.Settings()):
-        reconcile = asyncio.create_task(
-            _reconcile_storage(), name="storage-reconcile"
-        )
+        reconcile = asyncio.create_task(_reconcile_storage(), name="storage-reconcile")
         try:
             yield
         finally:

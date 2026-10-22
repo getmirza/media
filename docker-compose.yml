@@ -2,6 +2,8 @@ services:
   app:
     build: app
     restart: unless-stopped
+    # Request drain (GRACEFUL_SHUTDOWN_SECONDS=25) + storage-write drain (5s).
+    stop_grace_period: 35s
     # command: ["python", "-m" ,"debugpy", "--listen", "0.0.0.0:3000", "-m", "main"]
     # ports:
     #   - 3000:3000

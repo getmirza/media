@@ -10,11 +10,12 @@ subprocess, stops it mid-request and checks the request still completes.
 import os
 import signal
 import socket
-import subprocess
+import subprocess  # noqa: S404
 import sys
 import textwrap
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import httpx
@@ -54,7 +55,7 @@ def _free_port() -> int:
         return sock.getsockname()[1]
 
 
-def _wait_for(condition: object, timeout: float) -> None:
+def _wait_for(condition: Callable[[], bool], timeout: float) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if condition():
