@@ -5,7 +5,8 @@ Uvicorn owns SIGINT/SIGTERM: on a stop signal it stops accepting connections,
 waits up to ``GRACEFUL_SHUTDOWN_SECONDS`` for in-flight requests, runs the
 lifespan shutdown (which waits up to ``STORAGE_SHUTDOWN_DRAIN_SECONDS`` for
 running storage writes) and only then returns from ``serve()``. Docker's
-``stop_grace_period`` must cover both waits (>= 35s with the defaults).
+``stop_grace_period`` must cover both waits plus the cancel waits, MongoDB
+close and Sentry flush (>= 40s with the defaults).
 """
 
 import asyncio

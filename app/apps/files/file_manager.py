@@ -39,6 +39,9 @@ _LOST_WRITE_ERROR = (
     "storage object missing: the write never completed "
     "(lost on a restart, or failed before storage tracking)"
 )
+_LOST_DOWNLOAD_ERROR = (
+    "upload/url download never completed (its task was lost, e.g. on a restart)"
+)
 
 
 def _forget_storage_write(key: str, task: asyncio.Task[datetime]) -> None:
@@ -507,10 +510,14 @@ class FileManager(metaclass=Singleton):
             existed.key,
             state,
         )
-        existed.storage_state = StorageState.pending
-        existed.stored_at = None
-        existed.storage_error = None
-        await existed.save()
+        # Only the storage fields and the pending clock: a whole-document save
+        # would undo a concurrent change to the record, such as a rename.
+        await existed.set({
+            "storage_state": StorageState.pending,
+            "stored_at": None,
+            "storage_error": None,
+            "updated_at": datetime.now(UTC),
+        })
         task = self._start_storage_write(
             file_bytes,
             key=existed.key,
@@ -535,15 +542,27 @@ class FileManager(metaclass=Singleton):
         return record
 
     async def _stored_object_time(self, file: FileMetaData) -> datetime | None:
-        """Return when ``file.key`` was stored, or None if storage lacks it."""
+        """
+        Return when ``file.key`` was stored, or None if storage lacks it.
+
+        None means the backend definitely reported the object missing. A
+        check that gets no answer (storage down or restarting, throttled,
+        a Cloudflare 52x) raises StorageNotReadyError and changes nothing,
+        so a transient error never marks a readable file as failed.
+        """
         obj = await ObjectMetaData.get_key(file.key)
         if obj is not None:
             return obj.created_at
         try:
             exists = await self.storage_backend.file_exists(file.key)
         except Exception as exc:
-            logging.exception(
-                "storage existence check failed uid=%s key=%s", file.uid, file.key
+            # Logged without a traceback: clients retry this every second
+            # while storage is down, and failed writes report themselves.
+            logging.warning(
+                "storage existence check failed uid=%s key=%s: %s",
+                file.uid,
+                file.key,
+                _describe(exc),
             )
             raise StorageNotReadyError(
                 uid=file.uid, detail="Storage could not be checked. Retry shortly."
@@ -560,13 +579,18 @@ class FileManager(metaclass=Singleton):
         ready. A missing one is a lost write -- at once for an unverified
         record, after STORAGE_PENDING_STALE_SECONDS for a pending one -- and
         makes it failed, so the next upload of that content writes it again.
+        An upload/url placeholder still processing after that threshold lost
+        its download task the same way.
         """
         if file.is_directory:
             return StorageState.ready
         if not file.key:
             # upload/url placeholder: the download has not produced a key yet
-            if file.status == FileStatus.processing:
+            if file.status != FileStatus.processing:
+                return StorageState.failed
+            if _age_seconds(file.updated_at) < Settings.STORAGE_PENDING_STALE_SECONDS:
                 return StorageState.pending
+            await self._fail_lost_placeholder(file)
             return StorageState.failed
         state = StorageState(file.storage_state)
         if state == StorageState.failed:
@@ -600,6 +624,32 @@ class FileManager(metaclass=Singleton):
         file.storage_error = _LOST_WRITE_ERROR
         return StorageState.failed
 
+    @staticmethod
+    async def _fail_lost_placeholder(file: FileMetaData) -> None:
+        """Mark an upload/url placeholder whose download task is gone."""
+        logging.error(
+            "storage write lost uid=%s key=None (upload/url download) age_s=%.0f",
+            file.uid,
+            _age_seconds(file.updated_at),
+        )
+        # Only while still processing; a download that finishes after all
+        # saves its result over this.
+        await FileMetaData.find({
+            "uid": file.uid,
+            "status": FileStatus.processing.value,
+        }).update({
+            "$set": {
+                "status": FileStatus.failed.value,
+                "error": _LOST_DOWNLOAD_ERROR,
+                "storage_state": StorageState.failed.value,
+                "storage_error": _LOST_DOWNLOAD_ERROR,
+            }
+        })
+        file.status = FileStatus.failed
+        file.error = _LOST_DOWNLOAD_ERROR
+        file.storage_state = StorageState.failed
+        file.storage_error = _LOST_DOWNLOAD_ERROR
+
     async def ensure_readable(self, file: FileMetaData) -> None:
         """
         Raise unless ``file``'s bytes are durably stored.
@@ -618,10 +668,14 @@ class FileManager(metaclass=Singleton):
         """
         Settle pending records left behind by a previous process.
 
-        Run at startup. A pending record older than
-        STORAGE_PENDING_STALE_SECONDS whose write is not running here becomes
-        ready when storage holds its object and failed (logged per record)
-        otherwise, so dedupe writes it again instead of sharing it.
+        Run at startup and once more after STORAGE_PENDING_STALE_SECONDS
+        (see server.server.lifespan). Every pending record whose write is not
+        running here is checked, whatever its age: it becomes ready when
+        storage holds its object (e.g. a write the shutdown drain abandoned
+        after its PUT landed). A missing object makes it failed (logged per
+        record) once the record is older than STORAGE_PENDING_STALE_SECONDS,
+        so dedupe writes it again instead of sharing it; younger records stay
+        pending and are counted as still_pending.
         """
         counts = {state.value: 0 for state in StorageState}
         records = (
@@ -631,21 +685,21 @@ class FileManager(metaclass=Singleton):
             .limit(limit)
             .to_list()
         )
-        stale = [
-            record
-            for record in records
-            if _age_seconds(record.updated_at) >= Settings.STORAGE_PENDING_STALE_SECONDS
-        ]
-        for record in stale:
+        checked = 0
+        for record in records:
+            if self.running_storage_write(record.key) is not None:
+                continue
+            checked += 1
             try:
                 state = await self.resolve_storage_state(record)
             except StorageNotReadyError:
                 state = StorageState.pending
             counts[state.value] += 1
-        if stale:
-            logging.warning(
+        if checked:
+            logging.log(
+                logging.WARNING if counts[StorageState.failed.value] else logging.INFO,
                 "storage reconcile: checked=%d ready=%d failed=%d still_pending=%d",
-                len(stale),
+                checked,
                 counts[StorageState.ready.value],
                 counts[StorageState.failed.value],
                 counts[StorageState.pending.value],
@@ -663,7 +717,8 @@ class FileManager(metaclass=Singleton):
         Give running storage writes up to ``wait_seconds`` to finish.
 
         Returns how many were still running and got cancelled. Their records
-        stay pending; the next start's reconcile settles them.
+        stay pending; the next start's reconcile marks them ready if the
+        object landed, and failed once they are stale if it did not.
         """
         loop = asyncio.get_running_loop()
         running = [
@@ -681,7 +736,7 @@ class FileManager(metaclass=Singleton):
         _, still_running = await asyncio.wait(running, timeout=wait_seconds)
         for task in still_running:
             logging.warning(
-                "shutdown: abandoning %s; it is reconciled at the next start",
+                "shutdown: abandoning %s; the next start reconciles it",
                 task.get_name(),
             )
             task.cancel()

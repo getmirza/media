@@ -1,10 +1,12 @@
 """
 Storage-state errors and their HTTP responses.
 
-These are deliberately not ``HTTPException`` subclasses: Sentry's Starlette
-integration reports every 5xx ``HTTPException`` as an event, but a pending
-write (503) is normal flow control and a failed write is already reported
-once, with its traceback, when the write fails.
+A pending write (503) is normal flow control, and a failed write is already
+reported once, with its traceback, when the write fails; reading such a file
+must not report it again. Sentry's Starlette integration captures every
+handled exception that has an int ``status_code`` in 500-599, whether or not
+it is an ``HTTPException``. So these errors are not ``HTTPException``
+subclasses and carry their status as ``http_status``, never ``status_code``.
 """
 
 from fastapi import Request
@@ -18,7 +20,7 @@ class StorageWriteError(Exception):
 class StorageUnavailableError(Exception):
     """The file's metadata exists but its bytes cannot be served."""
 
-    status_code: int = 500
+    http_status: int = 500  # not "status_code": see the module docstring
     error_code: str = "storage_unavailable"
     retry_after: int | None = None
     message_en: str = "The file content is not available."
@@ -34,7 +36,7 @@ class StorageUnavailableError(Exception):
 class StorageNotReadyError(StorageUnavailableError):
     """The storage write is still running; the client should retry."""
 
-    status_code = 503
+    http_status = 503
     error_code = "storage_not_ready"
     retry_after = 1
     message_en = "The file is still being stored. Retry in a moment."
@@ -44,7 +46,7 @@ class StorageNotReadyError(StorageUnavailableError):
 class StorageWriteFailedError(StorageUnavailableError):
     """The storage write failed or was lost; the file must be uploaded again."""
 
-    status_code = 500
+    http_status = 500
     error_code = "storage_write_failed"
     message_en = "Storing the file failed. Upload it again."
     message_fa = "ذخیره‌سازی فایل ناموفق بود. لطفاً دوباره بارگذاری کنید."
@@ -56,7 +58,7 @@ def storage_unavailable_response(exc: StorageUnavailableError) -> JSONResponse:
     if exc.retry_after is not None:
         headers["Retry-After"] = str(exc.retry_after)
     return JSONResponse(
-        status_code=exc.status_code,
+        status_code=exc.http_status,
         content={
             "message": {"en": exc.message_en, "fa": exc.message_fa},
             "error_code": exc.error_code,

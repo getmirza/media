@@ -2,7 +2,7 @@ import logging
 import re
 import tempfile
 from collections.abc import AsyncIterator
-from datetime import datetime
+from datetime import UTC, datetime
 from io import BytesIO
 from typing import Never
 from urllib.parse import quote
@@ -109,6 +109,16 @@ def etag_matches(request: Request, file: FileMetaData) -> bool:
     current = f'"{file.filehash}"'
     candidates = [part.strip().removeprefix("W/") for part in header.split(",")]
     return "*" in candidates or current in candidates
+
+
+async def record_access(file: FileMetaData) -> None:
+    """
+    Save the read time alone.
+
+    A whole-document save from a request would put back the storage state
+    it loaded, over what the background storage write recorded meanwhile.
+    """
+    await file.set({"access_at": datetime.now()})
 
 
 def is_service_request(request: Request) -> bool:
@@ -377,15 +387,15 @@ class FilesRouter(usso_routes.AbstractTenantUSSORouter):
                 limit=Settings.page_max_limit,
             )
 
+        # 503 storage_not_ready while the write runs, 500 storage_write_failed
+        # if it failed or was lost; never presign, stream or confirm (304) a
+        # missing object.
+        await file_manager.ensure_readable(file)
+
         if not signed_url and etag_matches(request, file):
             return Response(status_code=304, headers=cache_headers(file))
 
-        # 503 storage_not_ready while the write runs, 500 storage_write_failed
-        # if it failed or was lost; never presign or stream a missing object.
-        await file_manager.ensure_readable(file)
-
-        file.access_at = datetime.now()
-        await file.save()
+        await record_access(file)
 
         if signed_url:
             presigned_url = await file_manager.generate_presigned_url(file)
@@ -616,8 +626,14 @@ class FilesRouter(usso_routes.AbstractTenantUSSORouter):
                 await item.restore(user.uid)
             elif not item.is_deleted and update.is_deleted:
                 await item.delete(user.uid)
+        # Save only what this PATCH changes: a whole-document save would put
+        # back the storage_state loaded above over the outcome the background
+        # storage write recorded meanwhile (e.g. a PATCH right after a
+        # non-blocking upload).
+        changes: dict[str, object] = {}
         if update.filename:
             item.filename = update.filename
+            changes["filename"] = item.filename
         if update.parent_id:
             existing: list[FileMetaData] = await FileMetaData.list_items(
                 user_id=user.uid,
@@ -630,14 +646,18 @@ class FilesRouter(usso_routes.AbstractTenantUSSORouter):
                     detail="Parent directory not found",
                 )
             item.parent_id = update.parent_id
+            changes["parent_id"] = item.parent_id
         if update.public_permission:
             item.public_permission.permission = update.public_permission.permission
             item.public_permission.updated_at = datetime.now()
             item.explicitly_public = item.public_permission.read
+            changes["public_permission"] = item.public_permission
+            changes["explicitly_public"] = item.explicitly_public
         for permission in update.permissions:
             await item.set_permission(permission)
+            changes["permissions"] = item.permissions
 
-        await item.save()
+        await item.set({**changes, "updated_at": datetime.now(UTC)})
         return item
 
     async def delete_item(
@@ -995,8 +1015,7 @@ async def download_file_endpoint(
 
     await file_manager.ensure_readable(file)
 
-    file.access_at = datetime.now()
-    await file.save()
+    await record_access(file)
 
     if signed_url:
         presigned_url = await file_manager.generate_presigned_url(file)

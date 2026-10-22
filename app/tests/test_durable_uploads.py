@@ -19,18 +19,25 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
+import sentry_sdk
+from sentry_sdk.integrations.fastapi import FastApiIntegration
+from sentry_sdk.integrations.logging import LoggingIntegration
+from sentry_sdk.integrations.starlette import StarletteIntegration
+from sentry_sdk.transport import Transport
 from starlette.applications import Starlette
 from starlette.responses import PlainTextResponse
 from starlette.routing import Route
 from starlette.testclient import TestClient
 
+from apps.files.errors import StorageNotReadyError
 from apps.files.file_manager import file_manager
 from apps.files.file_validator import FileHashCalculator
 from apps.files.models import FileMetaData, ObjectMetaData
-from apps.files.routes import form_flag
-from apps.files.schemas import StorageState
+from apps.files.routes import FilesRouter, form_flag
+from apps.files.schemas import FileStatus, StorageState
 from server.config import Settings
 from tests.conftest import TEST_USER_ID
+from tests.test_storage_backends import FakeS3Client, client_error, s3_backend
 from utils.error_cache import install_error_no_store
 
 
@@ -564,3 +571,255 @@ async def test_base64_upload_honours_blocking(
     body = response.json()
     assert body["storage_state"] == "ready"
     assert (await authenticated_client.get(f"/f/{body['uid']}")).content == content
+
+
+class _NoNetwork(Transport):
+    """Keep test events off the network."""
+
+    def capture_envelope(self, envelope: object) -> None:
+        pass
+
+
+@pytest.fixture
+def sentry_events() -> Iterator[list[dict]]:
+    """Sentry with the production integrations, recording events."""
+    from server.server import app
+
+    events: list[dict] = []
+
+    def before_send(event: dict, _hint: dict) -> None:
+        events.append(event)
+
+    sentry_sdk.init(
+        dsn="https://public@sentry.invalid/1",
+        transport=_NoNetwork,
+        default_integrations=False,
+        auto_enabling_integrations=False,
+        integrations=[
+            LoggingIntegration(),
+            StarletteIntegration(),
+            FastApiIntegration(),
+        ],
+        before_send=before_send,
+        send_client_reports=False,
+    )
+    app.middleware_stack = None  # Sentry wraps handlers as the stack is built
+    try:
+        yield events
+    finally:
+        sentry_sdk.get_global_scope().set_client(None)
+        app.middleware_stack = None
+
+
+def exception_types(events: list[dict]) -> list[str]:
+    return [
+        value["type"]
+        for event in events
+        for value in event.get("exception", {}).get("values", [])
+    ]
+
+
+@pytest.mark.asyncio
+async def test_storage_state_reads_are_not_reported_to_sentry(
+    authenticated_client: httpx.AsyncClient,
+    storage: GatedStorage,
+    sentry_events: list[dict],
+) -> None:
+    pending = (await upload(authenticated_client, unique_content("s-pend"))).json()
+    failed = await make_record(
+        unique_content("s-failed"), state=StorageState.failed, age=timedelta(0)
+    )
+
+    for _ in range(3):  # clients poll with Retry-After: 1
+        response = await authenticated_client.get(f"/f/{pending['uid']}")
+        assert response.status_code == 503
+        response = await authenticated_client.get(f"/f/{failed.uid}")
+        assert response.status_code == 500
+
+    reported = exception_types(sentry_events)
+    assert "StorageNotReadyError" not in reported
+    assert "StorageWriteFailedError" not in reported
+
+    # Control: Sentry reports any handled error with a 5xx int status_code,
+    # so the same read is reported once the attribute is called that.
+    with patch.object(StorageNotReadyError, "status_code", 503, create=True):
+        response = await authenticated_client.get(f"/f/{pending['uid']}")
+    assert response.status_code == 503
+    assert "StorageNotReadyError" in exception_types(sentry_events)
+
+    storage.gate.set()
+    await wait_for_write(pending["key"])
+
+
+@pytest.mark.asyncio
+async def test_a_storage_outage_never_fails_a_readable_file(
+    authenticated_client: httpx.AsyncClient, storage: GatedStorage
+) -> None:
+    content = unique_content("outage")
+    legacy = await make_record(content, state=None, age=timedelta(days=30))
+    await storage.inner.upload_file(BytesIO(content), legacy.key)
+    outage = FakeS3Client(client_error("502", 502))  # Cloudflare, rustfs down
+
+    with patch.object(file_manager, "_storage_backend", s3_backend(outage)):
+        for _ in range(2):
+            response = await authenticated_client.get(f"/f/{legacy.uid}")
+            assert response.status_code == 503
+            assert response.json()["error"] == "storage_not_ready"
+            assert response.headers["Retry-After"] == "1"
+
+    assert outage.calls == 2  # checked again on the next read, not cached
+    unchanged = await record(legacy.uid)
+    assert unchanged.storage_state == StorageState.ready
+    assert unchanged.stored_at is None
+    assert unchanged.storage_error is None
+
+    # storage is back: the read verifies the object and serves it
+    response = await authenticated_client.get(f"/f/{legacy.uid}")
+    assert response.status_code == 200
+    assert response.content == content
+    assert (await record(legacy.uid)).stored_at is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("if_none_match", ["*", "etag"])
+async def test_conditional_get_never_confirms_an_unwritten_file(
+    authenticated_client: httpx.AsyncClient,
+    storage: GatedStorage,
+    if_none_match: str,
+) -> None:
+    content = unique_content("etag")
+    body = (await upload(authenticated_client, content)).json()
+    filehash = FileHashCalculator.calculate_file_hash_from_bytes(BytesIO(content))
+    headers = {"If-None-Match": "*" if if_none_match == "*" else f'"{filehash}"'}
+
+    response = await authenticated_client.get(f"/f/{body['uid']}", headers=headers)
+    assert response.status_code == 503
+
+    storage.gate.set()
+    await wait_for_write(body["key"])
+    response = await authenticated_client.get(f"/f/{body['uid']}", headers=headers)
+    assert response.status_code == 304
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", [StorageState.ready, StorageState.failed])
+async def test_patch_keeps_the_storage_outcome_recorded_meanwhile(
+    authenticated_client: httpx.AsyncClient,
+    storage: GatedStorage,
+    outcome: StorageState,
+) -> None:
+    pending = await make_record(
+        unique_content(f"patch-{outcome}"),
+        state=StorageState.pending,
+        age=timedelta(0),
+    )
+    get_file = FilesRouter.get_file
+
+    async def get_file_then_write_settles(
+        self: FilesRouter, request: object, uid: str, **kwargs: object
+    ) -> FileMetaData:
+        item = await get_file(self, request, uid, **kwargs)
+        # the background write finishes after this PATCH loaded the record
+        if outcome == StorageState.ready:
+            await FileMetaData.mark_key_stored(item.key, datetime.now(UTC))
+        else:
+            await FileMetaData.mark_key_failed(item.key, "OSError: simulated")
+        return item
+
+    with patch.object(FilesRouter, "get_file", get_file_then_write_settles):
+        response = await authenticated_client.patch(
+            f"/f/{pending.uid}", json={"filename": "renamed.txt"}
+        )
+
+    assert response.status_code == 200
+    assert response.json()["storage_state"] == outcome.value
+    saved = await record(pending.uid)
+    assert saved.filename == "renamed.txt"
+    assert saved.storage_state == outcome
+
+
+async def make_placeholder(age: timedelta) -> FileMetaData:
+    """An upload/url record whose background download has not finished."""
+    placeholder = FileMetaData(
+        user_id=TEST_USER_ID,
+        filename="from-url.bin",
+        content_type="application/octet-stream",
+        status=FileStatus.processing,
+        storage_state=StorageState.pending,
+    )
+    await placeholder.save()
+    await FileMetaData.find({"uid": placeholder.uid}).update({
+        "$set": {"updated_at": datetime.now(UTC) - age}
+    })
+    return await record(placeholder.uid)
+
+
+@pytest.mark.asyncio
+async def test_upload_url_placeholder_lost_on_restart_fails_once_stale(
+    authenticated_client: httpx.AsyncClient,
+    storage: GatedStorage,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fresh = await make_placeholder(timedelta(0))
+    stale = await make_placeholder(timedelta(hours=1))
+
+    response = await authenticated_client.get(f"/f/{fresh.uid}")
+    assert response.status_code == 503
+
+    with caplog.at_level(logging.INFO):
+        response = await authenticated_client.get(f"/f/{stale.uid}")
+    assert response.status_code == 500
+    assert response.json()["error"] == "storage_write_failed"
+    lost = await record(stale.uid)
+    assert lost.status == FileStatus.failed
+    assert lost.storage_state == StorageState.failed
+    assert "never completed" in lost.storage_error
+    assert any(
+        r.levelno == logging.ERROR
+        and r.getMessage().startswith("storage write lost")
+        and stale.uid in r.getMessage()
+        for r in caplog.records
+    )
+    # no longer pending, so it cannot crowd out the startup reconcile
+    assert await FileMetaData.find({
+        "storage_state": StorageState.pending.value,
+        "uid": stale.uid,
+    }).count() == 0
+
+
+@pytest.mark.asyncio
+async def test_startup_reconcile_settles_writes_abandoned_by_the_last_shutdown(
+    storage: GatedStorage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from server.server import _reconcile_storage
+
+    monkeypatch.setattr(Settings, "STORAGE_PENDING_STALE_SECONDS", 1)
+    landed_content = unique_content("abandoned-landed")
+    landed = await make_record(
+        landed_content, state=StorageState.pending, age=timedelta(0)
+    )
+    await storage.inner.upload_file(BytesIO(landed_content), landed.key)
+    missing = await make_record(
+        unique_content("abandoned-missing"),
+        state=StorageState.pending,
+        age=timedelta(0),
+    )
+
+    passes: list[tuple[StorageState, StorageState]] = []
+    reconcile = file_manager.reconcile_pending_writes
+
+    async def recording_reconcile(**kwargs: object) -> dict[str, int]:
+        counts = await reconcile(**kwargs)
+        passes.append((
+            (await record(landed.uid)).storage_state,
+            (await record(missing.uid)).storage_state,
+        ))
+        return counts
+
+    monkeypatch.setattr(file_manager, "reconcile_pending_writes", recording_reconcile)
+    await asyncio.wait_for(_reconcile_storage(), timeout=15)
+
+    assert passes == [
+        (StorageState.ready, StorageState.pending),  # at startup, whatever its age
+        (StorageState.ready, StorageState.failed),  # once it is stale
+    ]
