@@ -16,6 +16,14 @@ class FileStatus(StrEnum):
     failed = "failed"
 
 
+class StorageState(StrEnum):
+    """Whether a file's bytes are durably in the storage backend."""
+
+    pending = "pending"  # metadata saved, storage write still running
+    ready = "ready"  # object written and verified
+    failed = "failed"  # write failed, or was lost (e.g. restart mid-write)
+
+
 class PermissionEnum(IntEnum):
     """
     Permission levels for file access control.
@@ -130,6 +138,16 @@ class FileMetaDataSchema(FileMetaDataCreate, UserOwnedEntitySchema):
 
     status: FileStatus = FileStatus.completed
     error: str | None = None
+
+    # Records saved before storage tracking existed have no state and load as
+    # ready with stored_at=None; their object is verified on first read.
+    storage_state: StorageState = StorageState.ready
+    stored_at: datetime | None = None
+
+    # Only an explicit grant of public read (upload ``public_permission`` or
+    # PATCH) lets shared caches (CDN) keep the file; the server-wide default
+    # public read does not.
+    explicitly_public: bool = False
 
     history: list[FileMetaDataHistory] = Field(default_factory=list)
 

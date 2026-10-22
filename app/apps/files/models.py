@@ -7,7 +7,13 @@ from pydantic import Field
 from pymongo import ASCENDING, IndexModel
 from usso.exceptions import PermissionDenied
 
-from .schemas import FileMetaDataSchema, Permission, PermissionEnum, PermissionSchema
+from .schemas import (
+    FileMetaDataSchema,
+    Permission,
+    PermissionEnum,
+    PermissionSchema,
+    StorageState,
+)
 
 
 class ObjectMetaData(BaseEntity):
@@ -48,6 +54,56 @@ class ObjectMetaData(BaseEntity):
 
 
 class FileMetaData(FileMetaDataSchema, UserOwnedEntity):
+    # Why the storage write failed (exception type and message); kept off the
+    # response schema.
+    storage_error: str | None = None
+
+    @classmethod
+    async def mark_key_stored(cls, key: str, stored_at: datetime) -> None:
+        """Mark every record of ``key`` that is not verified yet as ready."""
+        await cls.find({
+            "key": key,
+            "$or": [
+                {"storage_state": {"$ne": StorageState.ready.value}},
+                {"stored_at": None},
+            ],
+        }).update({
+            "$set": {
+                "storage_state": StorageState.ready.value,
+                "stored_at": stored_at,
+                "storage_error": None,
+            }
+        })
+
+    @classmethod
+    async def mark_key_failed(
+        cls, key: str, error: str, *, include_unverified: bool = False
+    ) -> None:
+        """
+        Mark the pending records of ``key`` as failed.
+
+        ``include_unverified`` also fails ready records that were never
+        verified (saved before storage tracking); use it only once storage
+        is known not to hold the object.
+        """
+        query: dict[str, object] = {
+            "key": key,
+            "storage_state": StorageState.pending.value,
+        }
+        if include_unverified:
+            # Legacy records may lack storage_state; $ne also matches those.
+            query = {
+                "key": key,
+                "storage_state": {"$ne": StorageState.failed.value},
+                "stored_at": None,
+            }
+        await cls.find(query).update({
+            "$set": {
+                "storage_state": StorageState.failed.value,
+                "storage_error": error,
+            }
+        })
+
     @classmethod
     def _get_permission_query(
         cls,

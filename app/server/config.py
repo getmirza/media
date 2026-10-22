@@ -1,11 +1,24 @@
 """FastAPI server configuration."""
 
 import dataclasses
+import logging
 import os
 from pathlib import Path
 from typing import ClassVar
 
 from fastapi_mongo_base.core import config
+
+
+def _env_seconds(name: str, default: float) -> float:
+    """Read a non-negative number of seconds from the environment."""
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return max(float(raw), 0.0)
+    except ValueError:
+        logging.warning("Invalid %s=%r; using %ss", name, raw, default)
+        return default
 
 
 @dataclasses.dataclass
@@ -39,6 +52,22 @@ class Settings(config.Settings):
     NEXTCLOUD_USERNAME: str = os.getenv("NEXTCLOUD_USERNAME")
     NEXTCLOUD_PASSWORD: str = os.getenv("NEXTCLOUD_PASSWORD")
     NEXTCLOUD_WEBDAV_PATH: str = os.getenv("NEXTCLOUD_WEBDAV_PATH", "/apps/files")
+
+    # Storage write durability.
+    # How long an upload that matches an in-flight write (same user and
+    # content) waits for that write before answering 503 storage_not_ready.
+    STORAGE_DEDUPE_WAIT_SECONDS: float = _env_seconds(
+        "STORAGE_DEDUPE_WAIT_SECONDS", 60
+    )
+    # A pending record with no write running in this process and no object
+    # in storage is treated as a lost write after this long.
+    STORAGE_PENDING_STALE_SECONDS: float = _env_seconds(
+        "STORAGE_PENDING_STALE_SECONDS", 120
+    )
+    # How long the lifespan shutdown waits for running storage writes.
+    STORAGE_SHUTDOWN_DRAIN_SECONDS: float = _env_seconds(
+        "STORAGE_SHUTDOWN_DRAIN_SECONDS", 5
+    )
 
     accepted_file_types: ClassVar[list[str]] = [
         # "image/png",

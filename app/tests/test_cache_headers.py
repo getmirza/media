@@ -5,7 +5,12 @@ from apps.files.routes import PUBLIC_MAX_AGE, cache_headers, etag_matches
 from apps.files.schemas import PermissionEnum, PermissionSchema
 
 
-def make_file(*, public: bool, filehash: str | None = "abc123") -> object:
+def make_file(
+    *,
+    public: bool,
+    explicit: bool = True,
+    filehash: str | None = "abc123",
+) -> object:
     from apps.files.models import FileMetaData
 
     return FileMetaData(
@@ -17,6 +22,7 @@ def make_file(*, public: bool, filehash: str | None = "abc123") -> object:
         public_permission=PermissionSchema(
             permission=PermissionEnum.READ if public else PermissionEnum.NONE
         ),
+        explicitly_public=explicit and public,
     )
 
 
@@ -27,17 +33,30 @@ def make_request(if_none_match: str | None = None) -> Request:
     return Request({"type": "http", "headers": headers})
 
 
-def test_public_file_is_shared_cacheable() -> None:
+def test_explicitly_public_file_is_shared_cacheable() -> None:
     headers = cache_headers(make_file(public=True))
     assert headers["ETag"] == '"abc123"'
     assert headers["Cache-Control"].startswith(f"public, max-age={PUBLIC_MAX_AGE}")
     assert "immutable" not in headers["Cache-Control"]
 
 
+def test_default_public_read_is_not_shared_cacheable() -> None:
+    """Every upload is link-readable by default; that must not reach the CDN."""
+    headers = cache_headers(make_file(public=True, explicit=False))
+    assert headers["Cache-Control"] == "private, no-cache"
+    assert headers["ETag"] == '"abc123"'
+
+
 def test_private_file_is_not_shared_cacheable() -> None:
     headers = cache_headers(make_file(public=False))
     assert headers["Cache-Control"] == "private, no-cache"
     assert "public" not in headers["Cache-Control"]
+
+
+def test_revoked_public_read_is_not_shared_cacheable() -> None:
+    file = make_file(public=True)
+    file.public_permission.permission = PermissionEnum.NONE
+    assert cache_headers(file)["Cache-Control"] == "private, no-cache"
 
 
 def test_missing_hash_omits_etag() -> None:

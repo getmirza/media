@@ -1,8 +1,11 @@
 """Unified file manager using pluggable storage backends."""
 
 import asyncio
+import functools
 import logging
+import time
 from collections.abc import AsyncGenerator
+from datetime import UTC, datetime
 from io import BytesIO
 from pathlib import Path
 
@@ -12,11 +15,57 @@ from fastapi_mongo_base.utils import basic
 from singleton import Singleton
 
 from server.config import Settings
+from utils.tracing import get_trace_id
 
+from .errors import StorageNotReadyError, StorageWriteError, StorageWriteFailedError
 from .file_validator import FileHashCalculator, FileValidator
 from .models import FileMetaData, ObjectMetaData
-from .schemas import FileMetaDataHistory, PermissionEnum, PermissionSchema
+from .schemas import (
+    FileMetaDataHistory,
+    FileStatus,
+    PermissionEnum,
+    PermissionSchema,
+    StorageState,
+)
 from .storage_backend import StorageBackend
+
+# Storage writes still running in this process, by storage key. asyncio keeps
+# only weak references to tasks, so this map is what keeps a background write
+# alive; it also lets an upload of the same key join the running write
+# instead of starting a second one.
+_storage_writes: dict[str, asyncio.Task[datetime]] = {}
+
+_LOST_WRITE_ERROR = (
+    "storage object missing: the write never completed "
+    "(lost on a restart, or failed before storage tracking)"
+)
+
+
+def _forget_storage_write(key: str, task: asyncio.Task[datetime]) -> None:
+    """Drop a finished write from the registry."""
+    if _storage_writes.get(key) is task:
+        del _storage_writes[key]
+    if not task.cancelled():
+        # A failure was already logged with its traceback and saved on the
+        # records by _run_storage_write; this only marks it as retrieved.
+        task.exception()
+
+
+def _elapsed_ms(started: float) -> int:
+    return int((time.monotonic() - started) * 1000)
+
+
+def _age_seconds(moment: datetime | None) -> float:
+    """Seconds since ``moment``; naive datetimes from MongoDB are UTC."""
+    if moment is None:
+        return float("inf")
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    return (datetime.now(UTC) - moment).total_seconds()
+
+
+def _describe(exc: BaseException) -> str:
+    return f"{type(exc).__name__}: {exc}"[:500]
 
 
 class FileManager(metaclass=Singleton):
@@ -77,6 +126,25 @@ class FileManager(metaclass=Singleton):
 
         return file_filename, file_filename
 
+    @staticmethod
+    def _upload_public_permission(raw: object) -> tuple[PermissionSchema, bool]:
+        """Return the upload's public permission and whether it was explicit."""
+        default = PermissionSchema(
+            permission=(
+                PermissionEnum.READ
+                if Settings().pubilc_access_type
+                else PermissionEnum.NONE
+            )
+        )
+        if not raw:
+            return default, False
+        try:
+            permission = PermissionSchema.model_validate_json(raw)
+        except Exception as e:
+            logging.warning("Invalid public_permission: %s\n%s", e, raw)
+            return default, False
+        return permission, permission.read
+
     async def process_file(
         self,
         file: UploadFile,
@@ -98,7 +166,10 @@ class FileManager(metaclass=Singleton):
                 visible to the whole workspace instead of just the user
             parent_id: Parent directory ID
             filename: Custom filename
-            blocking: Whether to wait for upload completion
+            blocking: Return only once the object is durably stored (no
+                record is created if the write fails). Otherwise the record
+                is returned with storage_state=pending and reads answer 503
+                storage_not_ready until the background write finishes.
             **kwargs: Additional parameters
 
         Returns:
@@ -123,54 +194,26 @@ class FileManager(metaclass=Singleton):
         filehash = FileHashCalculator.calculate_file_hash_from_bytes(file_bytes)
         filename = file_bytes.name
 
-        # Check if file already exists
+        # Same user and content in the same directory: reuse that record, but
+        # never one whose object failed or is missing.
         existing: list[FileMetaData] = await FileMetaData.list_items(
             filehash=filehash, user_id=user_id
         )
         for existed in existing:
             if existed.parent_id == parent_id:
-                return existed
+                return await self._reuse_existing(
+                    existed, file_bytes, blocking=blocking, **kwargs
+                )
 
         # Generate storage key
         specific_dir = f"{Settings.specific_dir}/" if Settings.specific_dir else ""
         file_key = f"{Settings.project_name}/{specific_dir}{user_id}/{filehash}"
 
-        # Upload to storage backend
-        upload_task = asyncio.create_task(
-            self._manage_upload_to_storage(
-                file_bytes,
-                file_key,
-                size=size,
-                filehash=filehash,
-                content_type=mime,
-                **kwargs,
-            )
+        public_permission, explicitly_public = self._upload_public_permission(
+            kwargs.get("public_permission")
         )
-        if blocking:
-            await upload_task
 
-        # Set up permissions
-        public_permission = PermissionSchema(
-            permission=(
-                PermissionEnum.READ
-                if Settings().pubilc_access_type
-                else PermissionEnum.NONE
-            )
-        )
-        if kwargs.get("public_permission"):
-            try:
-                public_permission = PermissionSchema.model_validate_json(
-                    kwargs.get("public_permission")
-                )
-            except Exception as e:
-                logging.warning(
-                    "Invalid public_permission: %s\n%s",
-                    e,
-                    kwargs.get("public_permission"),
-                )
-
-        # Create metadata record
-        return await FileMetaData(
+        metadata = FileMetaData(
             user_id=user_id,
             workspace_id=workspace_id,
             meta_data=file_metadata,
@@ -181,7 +224,30 @@ class FileManager(metaclass=Singleton):
             size=size,
             parent_id=parent_id,
             public_permission=public_permission,
-        ).save()
+            explicitly_public=explicitly_public,
+            storage_state=StorageState.pending,
+        )
+        write = functools.partial(
+            self._start_storage_write,
+            file_bytes,
+            key=file_key,
+            uid=metadata.uid,
+            size=size,
+            filehash=filehash,
+            content_type=mime,
+            upload_kwargs=kwargs,
+        )
+
+        if blocking:
+            # Durable before visible: the record exists only once stored.
+            metadata.stored_at = await self._await_storage_write(write(), uid=None)
+            metadata.storage_state = StorageState.ready
+            return await metadata.save()
+
+        # Save first so the write's outcome is recorded on this record.
+        await metadata.save()
+        write()
+        return metadata
 
     async def change_file(
         self,
@@ -197,7 +263,8 @@ class FileManager(metaclass=Singleton):
         Args:
             file_metadata: Existing file metadata
             file: New file content
-            blocking: Whether to wait for upload completion
+            blocking: Wait until the new content is stored; on failure the
+                record keeps serving the old content
             overwrite: Whether to overwrite or keep history
             **kwargs: Additional parameters
 
@@ -223,23 +290,25 @@ class FileManager(metaclass=Singleton):
         if existing:
             for existed in existing:
                 if existed.parent_id == file_metadata.parent_id:
-                    return existed
+                    return await self._reuse_existing(
+                        existed, file_bytes, blocking=blocking
+                    )
 
         # Generate new storage key
         file_key = f"{Settings().project_name}/{filehash}"
-
-        # Upload new file
-        upload_task = asyncio.create_task(
-            self._manage_upload_to_storage(
-                file_bytes,
-                file_key,
-                size=size,
-                filehash=filehash,
-                content_type=mime,
-            )
+        write = functools.partial(
+            self._start_storage_write,
+            file_bytes,
+            key=file_key,
+            uid=file_metadata.uid,
+            size=size,
+            filehash=filehash,
+            content_type=mime,
         )
+
+        stored_at = None
         if blocking:
-            await upload_task
+            stored_at = await self._await_storage_write(write(), uid=file_metadata.uid)
 
         # Handle old file
         if overwrite:
@@ -255,8 +324,367 @@ class FileManager(metaclass=Singleton):
         file_metadata.content_type = mime
         file_metadata.filehash = filehash
         file_metadata.filename = file_bytes.name
+        file_metadata.storage_state = (
+            StorageState.ready if blocking else StorageState.pending
+        )
+        file_metadata.stored_at = stored_at
+        file_metadata.storage_error = None
 
-        return await file_metadata.save()
+        await file_metadata.save()
+        if not blocking:
+            write()
+        return file_metadata
+
+    def running_storage_write(self, key: str | None) -> asyncio.Task | None:
+        """Return the write of ``key`` still running in this event loop."""
+        task = _storage_writes.get(key) if key else None
+        if task is None or task.done():
+            return None
+        if task.get_loop() is not asyncio.get_running_loop():
+            return None  # left over from an event loop that is gone (tests)
+        return task
+
+    def _start_storage_write(
+        self,
+        file_bytes: BytesIO,
+        *,
+        key: str,
+        uid: str,
+        size: int,
+        filehash: str,
+        content_type: str,
+        upload_kwargs: dict[str, object] | None = None,
+    ) -> asyncio.Task[datetime]:
+        """Start the background write of ``key``, or join the running one."""
+        running = self.running_storage_write(key)
+        if running is not None:
+            return running
+        task = asyncio.create_task(
+            self._run_storage_write(
+                file_bytes,
+                key=key,
+                uid=uid,
+                size=size,
+                filehash=filehash,
+                content_type=content_type,
+                upload_kwargs=upload_kwargs,
+            ),
+            name=f"storage-write uid={uid} key={key}",
+        )
+        _storage_writes[key] = task
+        task.add_done_callback(functools.partial(_forget_storage_write, key))
+        return task
+
+    @staticmethod
+    async def _await_storage_write(
+        task: asyncio.Task[datetime], *, uid: str | None
+    ) -> datetime:
+        """Wait for a write; a cancelled request must not cancel the write."""
+        try:
+            return await asyncio.shield(task)
+        except StorageWriteError as exc:
+            raise StorageWriteFailedError(uid=uid) from exc
+
+    async def _run_storage_write(
+        self,
+        file_bytes: BytesIO,
+        *,
+        key: str,
+        uid: str,
+        size: int,
+        filehash: str,
+        content_type: str,
+        upload_kwargs: dict[str, object] | None = None,
+    ) -> datetime:
+        """Write the object and record the outcome on every record of ``key``."""
+        trace_id = get_trace_id() or "-"
+        started = time.monotonic()
+        logging.info(
+            "storage write start uid=%s key=%s size=%d trace_id=%s",
+            uid,
+            key,
+            size,
+            trace_id,
+        )
+        try:
+            await self._manage_upload_to_storage(
+                file_bytes,
+                key,
+                filehash=filehash,
+                content_type=content_type,
+                size=size,
+                **(upload_kwargs or {}),
+            )
+        except asyncio.CancelledError:
+            logging.warning(
+                "storage write cancelled uid=%s key=%s size=%d duration_ms=%d "
+                "trace_id=%s; the record stays pending until reconciled",
+                uid,
+                key,
+                size,
+                _elapsed_ms(started),
+                trace_id,
+            )
+            raise
+        except Exception as exc:
+            logging.exception(
+                "storage write failed uid=%s key=%s size=%d duration_ms=%d "
+                "trace_id=%s",
+                uid,
+                key,
+                size,
+                _elapsed_ms(started),
+                trace_id,
+            )
+            try:
+                await FileMetaData.mark_key_failed(key, _describe(exc))
+            except Exception:
+                logging.exception(
+                    "could not record failed storage write uid=%s key=%s", uid, key
+                )
+            raise StorageWriteError(_describe(exc)) from exc
+
+        stored_at = datetime.now(UTC)
+        try:
+            await FileMetaData.mark_key_stored(key, stored_at)
+        except Exception:
+            # The object is stored; a read settles the record from
+            # ObjectMetaData later.
+            logging.exception(
+                "could not mark storage write ready uid=%s key=%s", uid, key
+            )
+        logging.info(
+            "storage write finished uid=%s key=%s size=%d duration_ms=%d trace_id=%s",
+            uid,
+            key,
+            size,
+            _elapsed_ms(started),
+            trace_id,
+        )
+        return stored_at
+
+    async def _reuse_existing(
+        self,
+        existed: FileMetaData,
+        file_bytes: BytesIO,
+        *,
+        blocking: bool,
+        **kwargs: object,
+    ) -> FileMetaData:
+        """Return a dedupe hit only once its object is stored (or storing)."""
+        running = self.running_storage_write(existed.key)
+        if running is not None:
+            if not blocking:
+                # Same contract as a fresh non-blocking upload: pending, and
+                # reads answer 503 until the running write lands.
+                return existed
+            try:
+                stored_at = await asyncio.wait_for(
+                    asyncio.shield(running),
+                    timeout=Settings.STORAGE_DEDUPE_WAIT_SECONDS,
+                )
+            except TimeoutError as exc:
+                raise StorageNotReadyError(
+                    uid=existed.uid,
+                    detail="An earlier upload of this content is still being stored.",
+                ) from exc
+            except StorageWriteError:
+                logging.warning(
+                    "dedupe hit uid=%s key=%s: the running write failed; "
+                    "writing the object again",
+                    existed.uid,
+                    existed.key,
+                )
+            else:
+                return await self._settle_stored(existed, stored_at)
+
+        state = await self.resolve_storage_state(existed)
+        if state == StorageState.ready:
+            return existed
+
+        logging.warning(
+            "dedupe hit uid=%s key=%s storage_state=%s: writing the object again",
+            existed.uid,
+            existed.key,
+            state,
+        )
+        existed.storage_state = StorageState.pending
+        existed.stored_at = None
+        existed.storage_error = None
+        await existed.save()
+        task = self._start_storage_write(
+            file_bytes,
+            key=existed.key,
+            uid=existed.uid,
+            size=existed.size,
+            filehash=existed.filehash,
+            content_type=existed.content_type,
+            upload_kwargs=kwargs,
+        )
+        if not blocking:
+            return existed
+        stored_at = await self._await_storage_write(task, uid=existed.uid)
+        return await self._settle_stored(existed, stored_at)
+
+    @staticmethod
+    async def _settle_stored(record: FileMetaData, stored_at: datetime) -> FileMetaData:
+        """Mark ``record`` (and its key) ready after a finished write."""
+        await FileMetaData.mark_key_stored(record.key, stored_at)
+        record.storage_state = StorageState.ready
+        record.stored_at = stored_at
+        record.storage_error = None
+        return record
+
+    async def _stored_object_time(self, file: FileMetaData) -> datetime | None:
+        """Return when ``file.key`` was stored, or None if storage lacks it."""
+        obj = await ObjectMetaData.get_key(file.key)
+        if obj is not None:
+            return obj.created_at
+        try:
+            exists = await self.storage_backend.file_exists(file.key)
+        except Exception as exc:
+            logging.exception(
+                "storage existence check failed uid=%s key=%s", file.uid, file.key
+            )
+            raise StorageNotReadyError(
+                uid=file.uid, detail="Storage could not be checked. Retry shortly."
+            ) from exc
+        return datetime.now(UTC) if exists else None
+
+    async def resolve_storage_state(self, file: FileMetaData) -> StorageState:
+        """
+        Return whether ``file``'s bytes can be served, settling stale records.
+
+        A pending record with no write running in this process, or a record
+        saved before storage tracking (ready without stored_at), is checked
+        against ObjectMetaData and the backend. A stored object makes it
+        ready. A missing one is a lost write -- at once for an unverified
+        record, after STORAGE_PENDING_STALE_SECONDS for a pending one -- and
+        makes it failed, so the next upload of that content writes it again.
+        """
+        if file.is_directory:
+            return StorageState.ready
+        if not file.key:
+            # upload/url placeholder: the download has not produced a key yet
+            if file.status == FileStatus.processing:
+                return StorageState.pending
+            return StorageState.failed
+        state = StorageState(file.storage_state)
+        if state == StorageState.failed:
+            return state
+        if state == StorageState.ready and file.stored_at is not None:
+            return state
+        if self.running_storage_write(file.key) is not None:
+            return StorageState.pending
+
+        stored_at = await self._stored_object_time(file)
+        if stored_at is not None:
+            await self._settle_stored(file, stored_at)
+            return StorageState.ready
+        if (
+            state == StorageState.pending
+            and _age_seconds(file.updated_at) < Settings.STORAGE_PENDING_STALE_SECONDS
+        ):
+            return StorageState.pending
+
+        logging.error(
+            "storage write lost uid=%s key=%s storage_state=%s age_s=%.0f",
+            file.uid,
+            file.key,
+            state,
+            _age_seconds(file.updated_at),
+        )
+        await FileMetaData.mark_key_failed(
+            file.key, _LOST_WRITE_ERROR, include_unverified=True
+        )
+        file.storage_state = StorageState.failed
+        file.storage_error = _LOST_WRITE_ERROR
+        return StorageState.failed
+
+    async def ensure_readable(self, file: FileMetaData) -> None:
+        """
+        Raise unless ``file``'s bytes are durably stored.
+
+        Raises:
+            StorageNotReadyError: the write is still running (503).
+            StorageWriteFailedError: the write failed or was lost (500).
+        """
+        state = await self.resolve_storage_state(file)
+        if state == StorageState.pending:
+            raise StorageNotReadyError(uid=file.uid)
+        if state == StorageState.failed:
+            raise StorageWriteFailedError(uid=file.uid)
+
+    async def reconcile_pending_writes(self, *, limit: int = 500) -> dict[str, int]:
+        """
+        Settle pending records left behind by a previous process.
+
+        Run at startup. A pending record older than
+        STORAGE_PENDING_STALE_SECONDS whose write is not running here becomes
+        ready when storage holds its object and failed (logged per record)
+        otherwise, so dedupe writes it again instead of sharing it.
+        """
+        counts = {state.value: 0 for state in StorageState}
+        records = await FileMetaData.find({
+            "storage_state": StorageState.pending.value
+        }).sort([("updated_at", 1)]).limit(limit).to_list()
+        stale = [
+            record
+            for record in records
+            if _age_seconds(record.updated_at) >= Settings.STORAGE_PENDING_STALE_SECONDS
+        ]
+        for record in stale:
+            try:
+                state = await self.resolve_storage_state(record)
+            except StorageNotReadyError:
+                state = StorageState.pending
+            counts[state.value] += 1
+        if stale:
+            logging.warning(
+                "storage reconcile: checked=%d ready=%d failed=%d still_pending=%d",
+                len(stale),
+                counts[StorageState.ready.value],
+                counts[StorageState.failed.value],
+                counts[StorageState.pending.value],
+            )
+        if len(records) == limit:
+            logging.warning(
+                "storage reconcile: stopped at %d pending records; the rest "
+                "are settled when read or uploaded again",
+                limit,
+            )
+        return counts
+
+    async def drain_storage_writes(self, timeout: float) -> int:
+        """
+        Give running storage writes up to ``timeout`` seconds to finish.
+
+        Returns how many were still running and got cancelled. Their records
+        stay pending; the next start's reconcile settles them.
+        """
+        loop = asyncio.get_running_loop()
+        running = [
+            task
+            for task in _storage_writes.values()
+            if not task.done() and task.get_loop() is loop
+        ]
+        if not running:
+            return 0
+        logging.info(
+            "shutdown: waiting up to %.1fs for %d storage writes",
+            timeout,
+            len(running),
+        )
+        _, still_running = await asyncio.wait(running, timeout=timeout)
+        for task in still_running:
+            logging.warning(
+                "shutdown: abandoning %s; it is reconciled at the next start",
+                task.get_name(),
+            )
+            task.cancel()
+        if still_running:
+            await asyncio.wait(still_running, timeout=1)
+        return len(still_running)
 
     @basic.retry_execution(attempts=3, delay=1)
     async def _manage_upload_to_storage(
