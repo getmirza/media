@@ -183,11 +183,13 @@ class NextCloudStorageBackend(StorageBackend):
         return True
 
     async def file_exists(self, key: str, **kwargs: object) -> bool:
-        """Check if file exists in NextCloud."""
+        """Check if file exists in NextCloud; only a 404 means missing."""
         try:
             self.get_client().file_info(key)
-        except Exception:
-            return False
+        except Exception as e:
+            if getattr(e, "status_code", None) == 404:
+                return False
+            raise
 
         return True
 

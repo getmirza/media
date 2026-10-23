@@ -2,7 +2,7 @@ import logging
 import re
 import tempfile
 from collections.abc import AsyncIterator
-from datetime import datetime
+from datetime import UTC, datetime
 from io import BytesIO
 from typing import Never
 from urllib.parse import quote
@@ -20,6 +20,7 @@ from usso.integrations.fastapi import USSOAuthentication
 
 from server.config import Settings
 
+from .errors import StorageNotReadyError
 from .file_manager import file_manager
 from .models import FileMetaData
 from .schemas import (
@@ -30,10 +31,32 @@ from .schemas import (
     MultiPartOut,
     PartUploadOut,
     PermissionEnum,
+    StorageState,
     VolumeOut,
 )
 
-_STORAGE_NOT_READY = Response(status_code=503, headers={"Retry-After": "1"})
+# Presigned storage URLs are short-lived credentials: never cache the redirect.
+NO_STORE = {"Cache-Control": "no-store"}
+
+_TRUTHY_FORM_VALUES = frozenset({"1", "true", "yes", "on"})
+
+
+def form_flag(value: object) -> bool:
+    """Parse a boolean multipart field the way FastAPI parses a bool query."""
+    return isinstance(value, str) and value.strip().lower() in _TRUTHY_FORM_VALUES
+
+
+def truncated_read(file: FileMetaData, expected_size: int) -> StorageNotReadyError:
+    """Log and describe a storage read that returned fewer bytes than expected."""
+    logging.warning(
+        "storage read truncated uid=%s key=%s expected_size=%d",
+        file.uid,
+        file.key,
+        expected_size,
+    )
+    return StorageNotReadyError(
+        uid=file.uid, detail="Storage returned an incomplete file. Retry shortly."
+    )
 
 
 async def _buffer_stream_or_none(
@@ -51,25 +74,26 @@ async def _buffer_stream_or_none(
     return body
 
 
-PUBLIC_MAX_AGE = 3600
-PUBLIC_STALE_WHILE_REVALIDATE = 86400
+# Short on purpose: a deleted or un-shared public file must stop being served
+# by the CDN within minutes, so no stale-while-revalidate either.
+PUBLIC_MAX_AGE = 300
 
 
 def cache_headers(file: FileMetaData) -> dict[str, str]:
     """
-    Validators and caching policy for a file response.
+    Validators and caching policy for a successful file response.
 
-    Public files may be cached by shared caches (CDN/edge) and revalidated with
-    the ETag; the uid is stable but content can be replaced, so never immutable.
+    Only files explicitly made public may be kept by shared caches (CDN/edge)
+    and revalidated with the ETag; the uid is stable but content can be
+    replaced, so never immutable. Every upload gets public read by default
+    (link sharing), so that default alone must not put user files on the CDN:
+    they stay private to the browser, which revalidates with the ETag.
     """
     headers: dict[str, str] = {}
     if file.filehash:
         headers["ETag"] = f'"{file.filehash}"'
-    if file.public_permission.read:
-        headers["Cache-Control"] = (
-            f"public, max-age={PUBLIC_MAX_AGE}, "
-            f"stale-while-revalidate={PUBLIC_STALE_WHILE_REVALIDATE}"
-        )
+    if file.explicitly_public and file.public_permission.read:
+        headers["Cache-Control"] = f"public, max-age={PUBLIC_MAX_AGE}"
     else:
         headers["Cache-Control"] = "private, no-cache"
     return headers
@@ -83,6 +107,16 @@ def etag_matches(request: Request, file: FileMetaData) -> bool:
     current = f'"{file.filehash}"'
     candidates = [part.strip().removeprefix("W/") for part in header.split(",")]
     return "*" in candidates or current in candidates
+
+
+async def record_access(file: FileMetaData) -> None:
+    """
+    Save the read time alone.
+
+    A whole-document save from a request would put back the storage state
+    it loaded, over what the background storage write recorded meanwhile.
+    """
+    await file.set({"access_at": datetime.now()})
 
 
 def is_service_request(request: Request) -> bool:
@@ -351,15 +385,19 @@ class FilesRouter(usso_routes.AbstractTenantUSSORouter):
                 limit=Settings.page_max_limit,
             )
 
+        # 503 storage_not_ready while the write runs, 500 storage_write_failed
+        # if it failed or was lost; never presign, stream or confirm (304) a
+        # missing object.
+        await file_manager.ensure_readable(file)
+
         if not signed_url and etag_matches(request, file):
             return Response(status_code=304, headers=cache_headers(file))
 
-        file.access_at = datetime.now()
-        await file.save()
+        await record_access(file)
 
         if signed_url:
             presigned_url = await file_manager.generate_presigned_url(file)
-            return RedirectResponse(presigned_url)
+            return RedirectResponse(presigned_url, headers=NO_STORE)
 
         range_header = request.headers.get("Range")
         file_size = file.size
@@ -433,7 +471,7 @@ class FilesRouter(usso_routes.AbstractTenantUSSORouter):
                     expected_size=content_length,
                 )
                 if body is None:
-                    return _STORAGE_NOT_READY
+                    raise truncated_read(file, content_length)
                 return Response(
                     content=body,
                     status_code=status_code,
@@ -446,7 +484,7 @@ class FilesRouter(usso_routes.AbstractTenantUSSORouter):
             headers["Content-Length"] = str(file_size)
             body = await _buffer_stream_or_none(stream, expected_size=file_size)
             if body is None:
-                return _STORAGE_NOT_READY
+                raise truncated_read(file, file_size)
             return Response(
                 content=body,
                 status_code=status_code,
@@ -467,11 +505,15 @@ class FilesRouter(usso_routes.AbstractTenantUSSORouter):
         signed_url: bool = False,
     ) -> Response:
         file: FileMetaData = await self.get_file(request, uid)
+        # A HEAD 200 tells callers the file is readable, so it must answer
+        # like GET while the object is not stored yet.
+        await file_manager.ensure_readable(file)
         headers = {
             "Content-Disposition": f"inline; filename*=UTF-8''{quote(file.filename)}'",
             "Content-Length": str(file.size),
             "Content-Type": file.content_type,
             "Accept-Ranges": "bytes",
+            **cache_headers(file),
         }
         if details:
             headers.update({
@@ -507,6 +549,8 @@ class FilesRouter(usso_routes.AbstractTenantUSSORouter):
     ) -> FileMetaData:
         user: UserData = await self.get_user(request)
         item: FileMetaData = await self.get_file(request, uid)
+        # Accept ``blocking`` as a multipart field as well as a query param.
+        blocking = blocking or form_flag((await request.form()).get("blocking"))
 
         # Service (API-key) callers -- e.g. mirza-bot -- are trusted
         # backend services acting on behalf of end users. A file they
@@ -580,8 +624,14 @@ class FilesRouter(usso_routes.AbstractTenantUSSORouter):
                 await item.restore(user.uid)
             elif not item.is_deleted and update.is_deleted:
                 await item.delete(user.uid)
+        # Save only what this PATCH changes: a whole-document save would put
+        # back the storage_state loaded above over the outcome the background
+        # storage write recorded meanwhile (e.g. a PATCH right after a
+        # non-blocking upload).
+        changes: dict[str, object] = {}
         if update.filename:
             item.filename = update.filename
+            changes["filename"] = item.filename
         if update.parent_id:
             existing: list[FileMetaData] = await FileMetaData.list_items(
                 user_id=user.uid,
@@ -594,13 +644,18 @@ class FilesRouter(usso_routes.AbstractTenantUSSORouter):
                     detail="Parent directory not found",
                 )
             item.parent_id = update.parent_id
+            changes["parent_id"] = item.parent_id
         if update.public_permission:
             item.public_permission.permission = update.public_permission.permission
             item.public_permission.updated_at = datetime.now()
+            item.explicitly_public = item.public_permission.read
+            changes["public_permission"] = item.public_permission
+            changes["explicitly_public"] = item.explicitly_public
         for permission in update.permissions:
             await item.set_permission(permission)
+            changes["permissions"] = item.permissions
 
-        await item.save()
+        await item.set({**changes, "updated_at": datetime.now(UTC)})
         return item
 
     async def delete_item(
@@ -651,7 +706,9 @@ class FilesRouter(usso_routes.AbstractTenantUSSORouter):
         form_data.pop("workspace_id", None)
         form_data.pop("parent_id", None)
         form_data.pop("filename", None)
-        form_data.pop("blocking", None)
+        # ``blocking`` may come as a query param or as a multipart field
+        # (mirza-bot sends the latter); either one waits for the write.
+        blocking = blocking or form_flag(form_data.pop("blocking", None))
         file = form_data.pop("file", file)
 
         file_metadata = await file_manager.process_file(
@@ -693,7 +750,13 @@ class FilesRouter(usso_routes.AbstractTenantUSSORouter):
         file_bytes = BytesIO(base64.b64decode(file))
         uploading_file = UploadFile(file=file_bytes, filename=filename or "file")
         return await self.upload_file(
-            request, user_id, blocking, uploading_file, parent_id, filename
+            request,
+            user_id=user_id,
+            workspace_id=None,
+            blocking=blocking,
+            file=uploading_file,
+            parent_id=parent_id,
+            filename=filename,
         )
 
     async def _download_to_temp_file(
@@ -797,6 +860,8 @@ class FilesRouter(usso_routes.AbstractTenantUSSORouter):
             file_metadata.size = completed_metadata.size
             file_metadata.content_type = completed_metadata.content_type
             file_metadata.status = FileStatus.completed
+            file_metadata.storage_state = completed_metadata.storage_state
+            file_metadata.stored_at = completed_metadata.stored_at
             await file_metadata.save()
 
             completed_metadata.is_deleted = True
@@ -806,6 +871,8 @@ class FilesRouter(usso_routes.AbstractTenantUSSORouter):
             logging.exception("Background upload failed")
             file_metadata.status = FileStatus.failed
             file_metadata.error = str(e)
+            file_metadata.storage_state = StorageState.failed
+            file_metadata.storage_error = f"{type(e).__name__}: {e}"[:500]
             await file_metadata.save()
         finally:
             await self._cleanup_temp_file(upload_file, temp_file_used)
@@ -842,6 +909,7 @@ class FilesRouter(usso_routes.AbstractTenantUSSORouter):
                 result = await self.upload_file(
                     request=request,
                     user_id=user_id,
+                    workspace_id=None,
                     blocking=True,
                     file=upload_file,
                     parent_id=parent_id,
@@ -860,6 +928,7 @@ class FilesRouter(usso_routes.AbstractTenantUSSORouter):
                 # size=0,
                 content_type="application/octet-stream",
                 status="processing",
+                storage_state=StorageState.pending,
                 # access_at=datetime.now(),
             )
             await file_metadata.save()
@@ -942,20 +1011,21 @@ async def download_file_endpoint(
             detail="Directory is not downloadable",
         )
 
-    file.access_at = datetime.now()
-    await file.save()
+    await file_manager.ensure_readable(file)
+
+    await record_access(file)
 
     if signed_url:
         presigned_url = await file_manager.generate_presigned_url(file)
 
-        return RedirectResponse(presigned_url)
+        return RedirectResponse(presigned_url, headers=NO_STORE)
 
     body = await _buffer_stream_or_none(
         file_manager.stream_file(file),
         expected_size=file.size,
     )
     if body is None:
-        return _STORAGE_NOT_READY
+        raise truncated_read(file, file.size)
 
     return Response(
         content=body,
@@ -965,5 +1035,6 @@ async def download_file_endpoint(
                 f"attachment; filename*=UTF-8''{quote(file.filename)}"
             ),
             "Content-Length": str(file.size),
+            **cache_headers(file),
         },
     )

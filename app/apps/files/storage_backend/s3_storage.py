@@ -28,6 +28,16 @@ class S3Config(BaseModel):
     domain: str | None = Settings.S3_DOMAIN
 
 
+_NOT_FOUND_CODES = frozenset({"404", "NoSuchKey", "NotFound"})
+
+
+def is_not_found(error: ClientError) -> bool:
+    """Return True only when S3 definitely reported the object as missing."""
+    code = str(error.response.get("Error", {}).get("Code", ""))
+    status = error.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+    return code in _NOT_FOUND_CODES or status == 404
+
+
 class S3StorageBackend(StorageBackend):
     """S3 storage backend implementation."""
 
@@ -262,12 +272,20 @@ class S3StorageBackend(StorageBackend):
         return True
 
     async def file_exists(self, key: str, **kwargs: object) -> bool:
-        """Check if file exists in S3."""
+        """
+        Check if file exists in S3.
+
+        Only a definite not-found answer is False. Any other error (403,
+        429, 5xx, a Cloudflare 52x while storage restarts) says nothing
+        about the object and is raised.
+        """
         async with self.get_client() as s3_client:
             try:
                 await s3_client.head_object(Bucket=self.bucket_name, Key=key)
-            except ClientError:
-                return False
+            except ClientError as e:
+                if is_not_found(e):
+                    return False
+                raise
         return True
 
     async def get_file_info(self, key: str, **kwargs: object) -> dict[str, object]:

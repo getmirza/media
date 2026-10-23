@@ -125,7 +125,12 @@ class StorageBackend(ABC, metaclass=AbstractSingleton):
             **kwargs: Backend-specific parameters
 
         Returns:
-            bool: True if file exists
+            bool: True if file exists, False only when the backend
+            definitely reports it missing
+
+        Raises:
+            Exception: the backend could not answer (outage, throttling,
+                permissions); callers must not read that as "missing"
         """
         pass
 
