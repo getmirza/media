@@ -74,8 +74,9 @@ async def _buffer_stream_or_none(
     return body
 
 
-PUBLIC_MAX_AGE = 3600
-PUBLIC_STALE_WHILE_REVALIDATE = 86400
+# Short on purpose: a deleted or un-shared public file must stop being served
+# by the CDN within minutes, so no stale-while-revalidate either.
+PUBLIC_MAX_AGE = 300
 
 
 def cache_headers(file: FileMetaData) -> dict[str, str]:
@@ -92,10 +93,7 @@ def cache_headers(file: FileMetaData) -> dict[str, str]:
     if file.filehash:
         headers["ETag"] = f'"{file.filehash}"'
     if file.explicitly_public and file.public_permission.read:
-        headers["Cache-Control"] = (
-            f"public, max-age={PUBLIC_MAX_AGE}, "
-            f"stale-while-revalidate={PUBLIC_STALE_WHILE_REVALIDATE}"
-        )
+        headers["Cache-Control"] = f"public, max-age={PUBLIC_MAX_AGE}"
     else:
         headers["Cache-Control"] = "private, no-cache"
     return headers

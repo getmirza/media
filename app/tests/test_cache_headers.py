@@ -36,8 +36,16 @@ def make_request(if_none_match: str | None = None) -> Request:
 def test_explicitly_public_file_is_shared_cacheable() -> None:
     headers = cache_headers(make_file(public=True))
     assert headers["ETag"] == '"abc123"'
-    assert headers["Cache-Control"].startswith(f"public, max-age={PUBLIC_MAX_AGE}")
+    assert headers["Cache-Control"] == f"public, max-age={PUBLIC_MAX_AGE}"
     assert "immutable" not in headers["Cache-Control"]
+
+
+def test_public_cache_is_short_and_never_serves_stale() -> None:
+    """A deleted or un-shared public file must drop off the CDN within minutes."""
+    headers = cache_headers(make_file(public=True))
+    assert PUBLIC_MAX_AGE <= 300
+    assert "stale-while-revalidate" not in headers["Cache-Control"]
+    assert "stale-if-error" not in headers["Cache-Control"]
 
 
 def test_default_public_read_is_not_shared_cacheable() -> None:
