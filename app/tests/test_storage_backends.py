@@ -6,7 +6,7 @@ says nothing about the object (403, throttling, a 5xx or a Cloudflare 52x
 while storage restarts) must raise instead of reading as "missing".
 """
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
 import pytest
@@ -33,7 +33,7 @@ class FakeS3Client:
         self.error = error
         self.calls = 0
 
-    async def head_object(self, **_kwargs: object) -> dict[str, object]:  # noqa: RUF029
+    async def head_object(self, **_kwargs: object) -> dict[str, object]:
         self.calls += 1
         if self.error is not None:
             raise self.error
@@ -49,7 +49,7 @@ def s3_backend(client: FakeS3Client) -> S3StorageBackend:
     })
 
     @asynccontextmanager
-    async def get_client() -> AsyncIterator[FakeS3Client]:  # noqa: RUF029
+    async def get_client() -> AsyncGenerator[FakeS3Client]:
         yield client
 
     backend.get_client = get_client
@@ -63,7 +63,8 @@ async def test_s3_existing_object() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("code", "status"), [("404", 404), ("NoSuchKey", 404), ("NotFound", 404)]
+    ("code", "status"),
+    [("404", 404), ("NoSuchKey", 404), ("NotFound", 404)],
 )
 async def test_s3_missing_object(code: str, status: int) -> None:
     backend = s3_backend(FakeS3Client(client_error(code, status)))

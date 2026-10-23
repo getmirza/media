@@ -781,10 +781,11 @@ async def test_upload_url_placeholder_lost_on_restart_fails_once_stale(
         for r in caplog.records
     )
     # no longer pending, so it cannot crowd out the startup reconcile
-    assert await FileMetaData.find({
+    still_pending = FileMetaData.find({
         "storage_state": StorageState.pending.value,
         "uid": stale.uid,
-    }).count() == 0
+    })
+    assert await still_pending.count() == 0
 
 
 @pytest.mark.asyncio
