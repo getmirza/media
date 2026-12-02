@@ -53,18 +53,19 @@ async def spool_upload(
             if limit and size > limit:
                 raise BaseHTTPException(
                     status_code=413,
+                    error_code="file_too_large",
                     error="file_too_large",
                     detail="File size exceeds the maximum allowed size",
                 )
             await run_in_threadpool(_write, spool, digest, chunk)
+        if not spool.head:  # empty upload: still a valid, empty file
+            limit_for_head(b"")
         spool.seek(0)
     except BaseException:
         spool.close()
         raise
     spool.size = size
     spool.sha256 = digest.hexdigest()
-    if not spool.head:  # empty upload: still a valid, empty file
-        limit_for_head(b"")
     return spool
 
 

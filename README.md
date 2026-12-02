@@ -67,7 +67,7 @@ Every upload and download uses bounded RAM, whatever the file size
 - **Upload:** the body is streamed to a spooled file (RAM up to 8 MiB, then a
   temporary file). Size, SHA-256 and the type (from the first 2 KiB) come
   from that one pass, and a file that crosses its size limit is refused with
-  413 while streaming. S3 gets files above 64 MiB as a multipart upload with
+  413 while streaming. S3 gets files above 16 MiB as a multipart upload with
   16 MiB parts.
 - **Download:** every GET streams in 1 MiB chunks, with and without `Range`.
   The first chunk is read before the response starts, so a missing object
@@ -75,11 +75,15 @@ Every upload and download uses bounded RAM, whatever the file size
   connection instead of looking complete.
 - **Size limits** (env, MiB): `MAX_UPLOAD_VIDEO_MIB` 2048,
   `MAX_UPLOAD_AUDIO_MIB` 1024, `MAX_UPLOAD_IMAGE_MIB` 100,
-  `MAX_UPLOAD_OTHER_MIB` 512, `MAX_UPLOAD_BASE64_MIB` 32 (the base64 route
+  `MAX_UPLOAD_OTHER_MIB` 2048, `MAX_UPLOAD_BASE64_MIB` 32 (the base64 route
   carries the whole file in a JSON body; use `/upload` for big files).
 - **Parallel large uploads:** `MAX_PARALLEL_LARGE_UPLOADS` (default 2) storage
-  writes of files above 64 MiB run at once; the rest wait their turn.
+  writes of files above 16 MiB run at once; the rest wait their turn.
 - **Container:** `mem_limit: 1g` and `restart: unless-stopped` in the root
   `docker-compose.yml`.
+- **Disk:** the web server first spools the multipart body to a temporary file,
+  then Media copies it to its own spool, so an upload uses up to twice its size
+  on disk while it runs. Files up to 16 MiB are buffered in RAM on GET so a
+  truncated read still becomes a retryable 503.
 - NextCloud storage still holds a whole file in RAM (its client takes bytes);
   S3 is the large-file path.

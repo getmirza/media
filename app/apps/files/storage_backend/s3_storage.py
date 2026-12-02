@@ -205,7 +205,7 @@ class S3StorageBackend(StorageBackend):
                 UploadId=upload_id,
                 MultipartUpload={"Parts": parts},
             )
-        except Exception:
+        except BaseException:  # a shutdown cancel must not orphan the parts
             logging.exception("Multipart upload failed")
             # Abort multipart upload on error
             await s3_client.abort_multipart_upload(
@@ -228,13 +228,15 @@ class S3StorageBackend(StorageBackend):
                 ):
                     file_bytes.write(chunk)
                 file_bytes.seek(0)
-            except ClientError as e:
+            except BaseException as e:
                 file_bytes.close()
-                raise BaseHTTPException(
-                    status_code=404,
-                    error="file_not_found",
-                    detail="File not found",
-                ) from e
+                if isinstance(e, ClientError):
+                    raise BaseHTTPException(
+                        status_code=404,
+                        error="file_not_found",
+                        detail="File not found",
+                    ) from e
+                raise
 
             return file_bytes
 

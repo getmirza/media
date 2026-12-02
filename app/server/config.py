@@ -95,7 +95,7 @@ class Settings(config.Settings):
     MAX_UPLOAD_VIDEO_MIB: int = _env_int("MAX_UPLOAD_VIDEO_MIB", 2048)
     MAX_UPLOAD_AUDIO_MIB: int = _env_int("MAX_UPLOAD_AUDIO_MIB", 1024)
     MAX_UPLOAD_IMAGE_MIB: int = _env_int("MAX_UPLOAD_IMAGE_MIB", 100)
-    MAX_UPLOAD_OTHER_MIB: int = _env_int("MAX_UPLOAD_OTHER_MIB", 512)
+    MAX_UPLOAD_OTHER_MIB: int = _env_int("MAX_UPLOAD_OTHER_MIB", 2048)
     # The base64 route carries the whole file inside a JSON body.
     MAX_UPLOAD_BASE64_MIB: int = _env_int("MAX_UPLOAD_BASE64_MIB", 32)
     # Chunk for every read, write and streamed response body.
@@ -105,10 +105,11 @@ class Settings(config.Settings):
     # Files above this size go to S3 as a multipart upload, one part in RAM.
     S3_MULTIPART_THRESHOLD_BYTES: int = _env_int(
         "S3_MULTIPART_THRESHOLD_BYTES",
-        64 * MIB,
+        16 * MIB,
     )
     S3_PART_BYTES: int = _env_int("S3_PART_BYTES", 16 * MIB, minimum=5 * MIB)
     # Storage writes of files above the threshold that may run at once.
+    SMALL_BODY_BUFFER_BYTES: int = _env_int("SMALL_BODY_BUFFER_BYTES", 8 * MIB)
     MAX_PARALLEL_LARGE_UPLOADS: int = _env_int("MAX_PARALLEL_LARGE_UPLOADS", 2)
     pubilc_access_type: bool = True
 

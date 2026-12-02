@@ -157,7 +157,7 @@ async def test_plain_get_streams_before_storage_finishes(
     local_storage: LocalStorageBackend,
 ) -> None:
     """The first bytes leave before the last chunk is read from storage."""
-    size = 3 * MIB
+    size = 12 * MIB
     stored = await FileMetaData(
         user_id="test-user-1",
         filename="s.bin",
@@ -171,7 +171,7 @@ async def test_plain_get_streams_before_storage_finishes(
     async def stream_file(_file: object, **_kwargs: object) -> AsyncIterator[bytes]:
         for i in range(3):
             events.append(f"read{i}")
-            yield b"x" * MIB
+            yield b"x" * (4 * MIB)
 
     async def ready(_file: object) -> None:
         return None
@@ -194,7 +194,7 @@ def test_size_limit_depends_on_the_kind_of_file() -> None:
     assert FileValidator.max_size_for("video/mp4") == 2048 * MIB
     assert FileValidator.max_size_for("audio/mpeg") == 1024 * MIB
     assert FileValidator.max_size_for("image/png") == 100 * MIB
-    assert FileValidator.max_size_for("application/pdf") == 512 * MIB
+    assert FileValidator.max_size_for("application/pdf") == 2048 * MIB
 
 
 @pytest.mark.asyncio
@@ -282,4 +282,73 @@ async def test_the_spool_is_closed_when_the_upload_is_a_duplicate_or_fails(
             upload2, user_id="spool-user", blocking=True
         )
     assert again.uid == first.uid  # a duplicate reuses the record
-    assert len(closed) >= 2  # both spools were closed, handed off or not
+    assert len({id(spool) for spool in closed}) == 2  # each spool closed
+
+
+@pytest.mark.asyncio
+async def test_streamed_get_reports_a_truncated_object() -> None:
+    from apps.files.errors import StorageNotReadyError
+    from apps.files.routes import _guarded_stream
+
+    file = FileMetaData.model_construct(uid="u", filename="t", key="k", size=10)
+
+    async def empty() -> AsyncIterator[bytes]:
+        if False:
+            yield b""
+
+    with pytest.raises(StorageNotReadyError):  # nothing at all: a clean 503
+        await _guarded_stream(empty(), file=file, expected_size=10)
+
+    async def short() -> AsyncIterator[bytes]:
+        yield b"12345"
+
+    body = await _guarded_stream(short(), file=file, expected_size=10)
+    with pytest.raises(OSError, match="truncated"):  # mid-stream: abort
+        [chunk async for chunk in body]
+
+
+class _FakeMultipartS3:
+    def __init__(self) -> None:
+        self.parts: list[int] = []
+        self.completed = False
+        self.aborted = False
+        self.put_whole = False
+
+    async def create_multipart_upload(self, **_k: object) -> dict:
+        return {"UploadId": "u"}
+
+    async def upload_part(self, *, Body: bytes, PartNumber: int, **_k: object) -> dict:  # noqa: N803
+        self.parts.append(len(Body))
+        return {"ETag": f"e{PartNumber}"}
+
+    async def complete_multipart_upload(self, **_k: object) -> None:
+        self.completed = True
+
+    async def abort_multipart_upload(self, **_k: object) -> None:
+        self.aborted = True
+
+    async def upload_fileobj(self, *_a: object, **_k: object) -> None:
+        self.put_whole = True
+
+
+@pytest.mark.asyncio
+async def test_s3_sends_everything_above_one_part_as_multipart() -> None:
+    from contextlib import asynccontextmanager
+    from io import BytesIO
+
+    from tests.test_storage_backends import s3_backend
+
+    client = _FakeMultipartS3()
+    backend = s3_backend(client)
+
+    @asynccontextmanager
+    async def get_client() -> AsyncIterator[_FakeMultipartS3]:
+        yield client
+
+    backend.get_client = get_client
+    size = Settings.S3_PART_BYTES * 2 + 5
+    await backend.upload_file(BytesIO(b"\0" * size), "k", content_type="video/mp4")
+    assert client.completed
+    assert not client.put_whole
+    assert max(client.parts) <= Settings.S3_PART_BYTES  # one part in RAM
+    assert sum(client.parts) == size

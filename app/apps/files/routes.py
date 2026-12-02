@@ -534,6 +534,12 @@ class FilesRouter(usso_routes.AbstractTenantUSSORouter):
             # file size. The first chunk is checked before the response starts.
             status_code = 200
             headers["Content-Length"] = str(file_size)
+            if file_size <= Settings.SMALL_BODY_BUFFER_BYTES:
+                # Small: buffer, so a truncated read becomes a retryable 503.
+                body = await _buffer_stream_or_none(stream, expected_size=file_size)
+                if body is None:
+                    raise truncated_read(file, file_size)
+                return Response(content=body, status_code=status_code, headers=headers)
             stream = await _guarded_stream(
                 stream,
                 file=file,
@@ -799,6 +805,7 @@ class FilesRouter(usso_routes.AbstractTenantUSSORouter):
         if len(file) > Settings.MAX_UPLOAD_BASE64_MIB * 1024 * 1024 * 4 // 3 + 4:
             raise BaseHTTPException(
                 status_code=413,
+                error_code="file_too_large",
                 error="file_too_large",
                 detail=(
                     f"base64 uploads are limited to {Settings.MAX_UPLOAD_BASE64_MIB} "
@@ -821,7 +828,7 @@ class FilesRouter(usso_routes.AbstractTenantUSSORouter):
         self,
         url: str,
         filename: str,
-        max_memory_size: int = 50 * 1024 * 1024,  # 50MB
+        max_memory_size: int = 16 * 1024 * 1024,  # 16MB
     ) -> tuple[UploadFile, bool]:
         """Download URL to temp file if large, otherwise keep in memory"""
         use_temp_file = False
@@ -858,6 +865,7 @@ class FilesRouter(usso_routes.AbstractTenantUSSORouter):
                             Path(temp_file_path).unlink(missing_ok=True)
                             raise BaseHTTPException(
                                 status_code=413,
+                                error_code="file_too_large",
                                 error="file_too_large",
                                 detail="File size exceeds the maximum allowed size",
                             )
@@ -1094,20 +1102,18 @@ async def download_file_endpoint(
 
         return RedirectResponse(presigned_url, headers=NO_STORE)
 
-    stream = await _guarded_stream(
-        file_manager.stream_file(file, chunk_size=Settings.IO_CHUNK_BYTES),
-        file=file,
-        expected_size=file.size,
-    )
+    stream = file_manager.stream_file(file, chunk_size=Settings.IO_CHUNK_BYTES)
+    headers = {
+        "Content-Disposition": f"attachment; filename*=UTF-8''{quote(file.filename)}",
+        "Content-Length": str(file.size),
+        **cache_headers(file),
+    }
+    if file.size <= Settings.SMALL_BODY_BUFFER_BYTES:
+        # Small: buffer, so a truncated read becomes a retryable 503.
+        body = await _buffer_stream_or_none(stream, expected_size=file.size)
+        if body is None:
+            raise truncated_read(file, file.size)
+        return Response(content=body, media_type=file.content_type, headers=headers)
 
-    return StreamingResponse(
-        stream,
-        media_type=file.content_type,
-        headers={
-            "Content-Disposition": (
-                f"attachment; filename*=UTF-8''{quote(file.filename)}"
-            ),
-            "Content-Length": str(file.size),
-            **cache_headers(file),
-        },
-    )
+    stream = await _guarded_stream(stream, file=file, expected_size=file.size)
+    return StreamingResponse(stream, media_type=file.content_type, headers=headers)
