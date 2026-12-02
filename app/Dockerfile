@@ -3,9 +3,12 @@ FROM ghcr.io/astral-sh/uv:python3.13-bookworm-slim AS fast-uv
 WORKDIR /app
 
 COPY pyproject.toml pyproject.toml
+# Versions of the image that runs in production: a rebuild must not pull newer
+# releases (sentry-sdk 3 broke fastapi-mongo-base at start-up, 2 Dec 2026).
+COPY constraints.txt constraints.txt
 
 # RUN uv sync --no-dev --no-cache --no-install-project
-RUN uv pip install --system --no-cache-dir .
+RUN uv pip install --system --no-cache-dir --constraint constraints.txt .
 
 
 FROM python:3.13-slim AS fast-server
