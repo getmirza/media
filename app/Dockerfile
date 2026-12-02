@@ -26,6 +26,8 @@ RUN addgroup --system --gid 1000 user \
     && chown -R user:user /app/logs
 
 USER user
+# glibc keeps a freed buffer per thread arena; two arenas keep large-upload RAM flat.
+ENV MALLOC_ARENA_MAX=2
 # Copy application code
 COPY --chown=user:user . .
 

@@ -76,12 +76,15 @@ class NextCloudStorageBackend(StorageBackend):
         """Upload file to NextCloud."""
         file_url = self._get_file_url(key)
         file_bytes.seek(0)
-        file_size = len(file_bytes.getvalue())
+        # The NextCloud client takes the whole content as bytes, so a large file
+        # is held in RAM here. NextCloud is not deployed; S3 is the large-file path.
+        content = file_bytes.read()
+        file_size = len(content)
 
         try:
             # Create parent directories if they don't exist
             await self._ensure_directories_exist(key)
-            self.get_client().put_file_contents(key, file_bytes.getvalue())
+            self.get_client().put_file_contents(key, content)
         except Exception as e:
             logging.exception("Failed to upload file")
             raise BaseHTTPException(

@@ -21,6 +21,21 @@ def _env_seconds(name: str, default: float) -> float:
         return default
 
 
+def _env_int(name: str, default: int, *, minimum: int = 1) -> int:
+    """Read an integer from the environment; a bad value falls back."""
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return max(int(raw), minimum)
+    except ValueError:
+        logging.warning("Invalid %s=%r; using %s", name, raw, default)
+        return default
+
+
+MIB = 1024 * 1024
+
+
 @dataclasses.dataclass
 class Settings(config.Settings):
     """Server config settings."""
@@ -74,6 +89,28 @@ class Settings(config.Settings):
         # "image/webp",
     ]
     size_limits: int = 0
+
+    # Memory policy: one request holds at most a few chunks in RAM, whatever
+    # the file size (see README "Memory policy"). Limits are in MiB.
+    MAX_UPLOAD_VIDEO_MIB: int = _env_int("MAX_UPLOAD_VIDEO_MIB", 2048)
+    MAX_UPLOAD_AUDIO_MIB: int = _env_int("MAX_UPLOAD_AUDIO_MIB", 1024)
+    MAX_UPLOAD_IMAGE_MIB: int = _env_int("MAX_UPLOAD_IMAGE_MIB", 100)
+    MAX_UPLOAD_OTHER_MIB: int = _env_int("MAX_UPLOAD_OTHER_MIB", 2048)
+    # The base64 route carries the whole file inside a JSON body.
+    MAX_UPLOAD_BASE64_MIB: int = _env_int("MAX_UPLOAD_BASE64_MIB", 32)
+    # Chunk for every read, write and streamed response body.
+    IO_CHUNK_BYTES: int = _env_int("IO_CHUNK_BYTES", MIB)
+    # An upload stays in RAM up to this size before it spills to disk.
+    UPLOAD_SPOOL_MEMORY_BYTES: int = _env_int("UPLOAD_SPOOL_MEMORY_BYTES", 8 * MIB)
+    # Files above this size go to S3 as a multipart upload, one part in RAM.
+    S3_MULTIPART_THRESHOLD_BYTES: int = _env_int(
+        "S3_MULTIPART_THRESHOLD_BYTES",
+        16 * MIB,
+    )
+    S3_PART_BYTES: int = _env_int("S3_PART_BYTES", 16 * MIB, minimum=5 * MIB)
+    # Storage writes of files above the threshold that may run at once.
+    SMALL_BODY_BUFFER_BYTES: int = _env_int("SMALL_BODY_BUFFER_BYTES", 8 * MIB)
+    MAX_PARALLEL_LARGE_UPLOADS: int = _env_int("MAX_PARALLEL_LARGE_UPLOADS", 2)
     pubilc_access_type: bool = True
 
     @property
