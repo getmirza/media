@@ -1,5 +1,6 @@
 """Local file storage backend implementation."""
 
+import asyncio
 import logging
 import shutil
 from collections.abc import AsyncGenerator
@@ -80,11 +81,16 @@ class LocalStorageBackend(StorageBackend):
         self._ensure_directory_exists(file_path)
 
         file_bytes.seek(0)
-        file_size = len(file_bytes.getvalue())
+        file_size = 0
 
-        # Write file asynchronously
+        # Write file asynchronously, one chunk at a time
         async with aiofiles.open(file_path, "wb") as f:
-            await f.write(file_bytes.getvalue())
+            while chunk := await asyncio.to_thread(
+                file_bytes.read,
+                Settings.IO_CHUNK_BYTES,
+            ):
+                await f.write(chunk)
+                file_size += len(chunk)
 
         return {
             "key": key,
@@ -141,7 +147,7 @@ class LocalStorageBackend(StorageBackend):
         start = start or 0
         if end is None:
             end = file_path.stat().st_size - 1
-        chunk_size: int = kwargs.get("chunk_size", 8192)
+        chunk_size: int = kwargs.get("chunk_size", Settings.IO_CHUNK_BYTES)
 
         async with aiofiles.open(file_path, "rb") as f:
             if start is not None:

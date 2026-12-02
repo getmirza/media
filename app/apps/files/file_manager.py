@@ -8,6 +8,7 @@ from collections.abc import AsyncGenerator
 from datetime import UTC, datetime
 from io import BytesIO
 from pathlib import Path
+from typing import BinaryIO
 
 from fastapi import UploadFile
 from fastapi_mongo_base.core.exceptions import BaseHTTPException
@@ -18,7 +19,7 @@ from server.config import Settings
 from utils.tracing import get_trace_id
 
 from .errors import StorageNotReadyError, StorageWriteError, StorageWriteFailedError
-from .file_validator import FileHashCalculator, FileValidator
+from .file_validator import FileValidator
 from .models import FileMetaData, ObjectMetaData
 from .schemas import (
     FileMetaDataHistory,
@@ -28,12 +29,36 @@ from .schemas import (
     StorageState,
 )
 from .storage_backend import StorageBackend
+from .upload_spool import UploadSpool, spool_upload
 
 # Storage writes still running in this process, by storage key. asyncio keeps
 # only weak references to tasks, so this map is what keeps a background write
 # alive; it also lets an upload of the same key join the running write
 # instead of starting a second one.
 _storage_writes: dict[str, asyncio.Task[datetime]] = {}
+
+# Storage writes of large files that may run at once (a few part buffers each).
+# One semaphore per event loop: a semaphore binds to the loop that first uses it.
+_large_write_slots: tuple[asyncio.AbstractEventLoop, asyncio.Semaphore] | None = None
+
+
+def _large_write_semaphore() -> asyncio.Semaphore:
+    global _large_write_slots
+    loop = asyncio.get_running_loop()
+    if _large_write_slots is None or _large_write_slots[0] is not loop:
+        _large_write_slots = (
+            loop,
+            asyncio.Semaphore(Settings.MAX_PARALLEL_LARGE_UPLOADS),
+        )
+    return _large_write_slots[1]
+
+
+def _close_quietly(file_bytes: BinaryIO) -> None:
+    try:
+        file_bytes.close()
+    except Exception:
+        logging.exception("could not close an upload spool")
+
 
 _LOST_WRITE_ERROR = (
     "storage object missing: the write never completed "
@@ -178,24 +203,53 @@ class FileManager(metaclass=Singleton):
         Returns:
             FileMetaData: File metadata record
         """
-        file_bytes = BytesIO(await file.read())
+        # Stream to a spool: RAM stays at one chunk whatever the file size, and
+        # the size limit, type, size and hash all come from that one pass.
+        file_bytes = await spool_upload(
+            file,
+            limit_for_head=FileValidator.limit_for_head,
+        )
+        try:
+            return await self._process_spooled(
+                file_bytes,
+                file_filename=file.filename,
+                user_id=user_id,
+                workspace_id=workspace_id,
+                parent_id=parent_id,
+                filename=filename,
+                blocking=blocking,
+                **kwargs,
+            )
+        finally:
+            # A storage write that took the file closes it itself.
+            if not file_bytes.handed_off:
+                _close_quietly(file_bytes)
 
+    async def _process_spooled(
+        self,
+        file_bytes: UploadSpool,
+        *,
+        file_filename: str | None,
+        user_id: str,
+        workspace_id: str | None,
+        parent_id: str | None,
+        filename: str | None,
+        blocking: bool,
+        **kwargs: object,
+    ) -> FileMetaData:
         filepath, filename = await self._get_filepath(
             user_id=user_id,
             filename=filename,
             parent_id=parent_id,
-            file_filename=file.filename,
+            file_filename=file_filename,
         )
-        file_bytes.name = filename
 
         file_metadata = {"file_dir": str(Path(filepath).parent) + "/"}
 
-        # Validate file and get metadata
-        mime, size = FileValidator.validate_file_and_get_metadata(file_bytes)
-
-        # Calculate file hash
-        filehash = FileHashCalculator.calculate_file_hash_from_bytes(file_bytes)
-        filename = file_bytes.name
+        mime = FileValidator.check_head_type(file_bytes.head)
+        size = file_bytes.size
+        FileValidator.validate_file_size(size, mime)
+        filehash = file_bytes.sha256
 
         # Same user and content in the same directory: reuse that record, but
         # never one whose object failed or is missing.
@@ -274,16 +328,41 @@ class FileManager(metaclass=Singleton):
         Returns:
             FileMetaData: Updated file metadata
         """
-        file_bytes = BytesIO(await file.read())
-        filehash = FileHashCalculator.calculate_file_hash_from_bytes(file_bytes)
-        mime, size = FileValidator.validate_file_and_get_metadata(file_bytes)
+        file_bytes = await spool_upload(
+            file,
+            limit_for_head=FileValidator.limit_for_head,
+        )
+        try:
+            return await self._change_spooled(
+                file_metadata,
+                file_bytes,
+                file_filename=file.filename,
+                blocking=blocking,
+                overwrite=overwrite,
+            )
+        finally:
+            if not file_bytes.handed_off:
+                _close_quietly(file_bytes)
+
+    async def _change_spooled(
+        self,
+        file_metadata: FileMetaData,
+        file_bytes: UploadSpool,
+        *,
+        file_filename: str | None,
+        blocking: bool,
+        overwrite: bool,
+    ) -> FileMetaData:
+        filehash = file_bytes.sha256
+        mime = FileValidator.check_head_type(file_bytes.head)
+        size = file_bytes.size
+        FileValidator.validate_file_size(size, mime)
         _, filename = await self._get_filepath(
             user_id=file_metadata.user_id,
             # filename=file_metadata.filename,
             parent_id=file_metadata.parent_id,
-            file_filename=file.filename,
+            file_filename=file_filename,
         )
-        file_bytes.name = filename
 
         # Check if file with this hash already exists
         existing = await FileMetaData.list_items(
@@ -326,7 +405,7 @@ class FileManager(metaclass=Singleton):
         file_metadata.size = size
         file_metadata.content_type = mime
         file_metadata.filehash = filehash
-        file_metadata.filename = file_bytes.name
+        file_metadata.filename = filename
         file_metadata.storage_state = (
             StorageState.ready if blocking else StorageState.pending
         )
@@ -349,7 +428,7 @@ class FileManager(metaclass=Singleton):
 
     def _start_storage_write(
         self,
-        file_bytes: BytesIO,
+        file_bytes: BinaryIO,
         *,
         key: str,
         uid: str,
@@ -361,7 +440,10 @@ class FileManager(metaclass=Singleton):
         """Start the background write of ``key``, or join the running one."""
         running = self.running_storage_write(key)
         if running is not None:
+            # The running write has its own copy; this one is not needed.
+            _close_quietly(file_bytes)
             return running
+        file_bytes.handed_off = True  # the write closes it from here on
         task = asyncio.create_task(
             self._run_storage_write(
                 file_bytes,
@@ -390,7 +472,7 @@ class FileManager(metaclass=Singleton):
 
     async def _run_storage_write(
         self,
-        file_bytes: BytesIO,
+        file_bytes: BinaryIO,
         *,
         key: str,
         uid: str,
@@ -410,14 +492,26 @@ class FileManager(metaclass=Singleton):
             trace_id,
         )
         try:
-            await self._manage_upload_to_storage(
-                file_bytes,
-                key,
-                filehash=filehash,
-                content_type=content_type,
-                size=size,
-                **(upload_kwargs or {}),
-            )
+            if size > Settings.S3_MULTIPART_THRESHOLD_BYTES:
+                # Large writes queue so only a few part buffers exist at once.
+                async with _large_write_semaphore():
+                    await self._manage_upload_to_storage(
+                        file_bytes,
+                        key,
+                        filehash=filehash,
+                        content_type=content_type,
+                        size=size,
+                        **(upload_kwargs or {}),
+                    )
+            else:
+                await self._manage_upload_to_storage(
+                    file_bytes,
+                    key,
+                    filehash=filehash,
+                    content_type=content_type,
+                    size=size,
+                    **(upload_kwargs or {}),
+                )
         except asyncio.CancelledError:
             logging.warning(
                 "storage write cancelled uid=%s key=%s size=%d duration_ms=%d "
@@ -445,6 +539,8 @@ class FileManager(metaclass=Singleton):
                     "could not record failed storage write uid=%s key=%s", uid, key
                 )
             raise StorageWriteError(_describe(exc)) from exc
+        finally:
+            _close_quietly(file_bytes)
 
         stored_at = datetime.now(UTC)
         try:
@@ -468,7 +564,7 @@ class FileManager(metaclass=Singleton):
     async def _reuse_existing(
         self,
         existed: FileMetaData,
-        file_bytes: BytesIO,
+        file_bytes: BinaryIO,
         *,
         blocking: bool,
         **kwargs: object,
@@ -747,7 +843,7 @@ class FileManager(metaclass=Singleton):
     @basic.retry_execution(attempts=3, delay=1)
     async def _manage_upload_to_storage(
         self,
-        file_bytes: BytesIO,
+        file_bytes: BinaryIO,
         file_key: str,
         filehash: str,
         content_type: str,
@@ -794,7 +890,6 @@ class FileManager(metaclass=Singleton):
             content_type=content_type,
             url=upload_result.get("url"),
         ).save()
-        file_bytes.close()
         return obj
 
     async def download_file(self, file_metadata: FileMetaData) -> BytesIO:

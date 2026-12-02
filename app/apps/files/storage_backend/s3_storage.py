@@ -2,10 +2,11 @@
 
 import asyncio
 import logging
+import tempfile
 from collections.abc import AsyncGenerator, Coroutine
 from contextlib import asynccontextmanager
 from datetime import datetime
-from io import BytesIO
+from typing import BinaryIO
 
 import aioboto3
 from aiobotocore.client import AioBaseClient
@@ -118,20 +119,28 @@ class S3StorageBackend(StorageBackend):
 
     async def upload_file(
         self,
-        file_bytes: BytesIO,
+        file_bytes: BinaryIO,
         key: str,
         content_type: str | None = None,
         metadata: dict[str, object] | None = None,
         **kwargs: object,
     ) -> dict[str, object]:
-        """Upload file to S3."""
+        """Upload file to S3; RAM use is bounded by one part, not the file."""
 
-        # Determine upload method based on file size
-        file_size = len(file_bytes.getvalue())
+        # A retry starts over, so measure and read from the start.
+        file_bytes.seek(0, 2)
+        file_size = file_bytes.tell()
+        file_bytes.seek(0)
 
         async with self.get_client() as s3_client:
-            if file_size > 100 * 1024 * 1024:  # 200MB
-                await self._upload_multipart(s3_client, file_bytes, key, content_type)
+            if file_size > Settings.S3_MULTIPART_THRESHOLD_BYTES:
+                await self._upload_multipart(
+                    s3_client,
+                    file_bytes,
+                    key,
+                    content_type,
+                    chunk_size=Settings.S3_PART_BYTES,
+                )
             else:
                 extra_args = {}
                 if content_type:
@@ -153,10 +162,10 @@ class S3StorageBackend(StorageBackend):
     async def _upload_multipart(
         self,
         s3_client: AioBaseClient,
-        file_bytes: BytesIO,
+        file_bytes: BinaryIO,
         key: str,
         content_type: str | None = None,
-        chunk_size: int = 32 * 1024 * 1024,  # 100MB
+        chunk_size: int = 16 * 1024 * 1024,
     ) -> None:
         """Upload large file using multipart upload."""
         # Create multipart upload
@@ -175,7 +184,7 @@ class S3StorageBackend(StorageBackend):
 
         try:
             while True:
-                chunk = file_bytes.read(chunk_size)
+                chunk = await asyncio.to_thread(file_bytes.read, chunk_size)
                 if not chunk:
                     break
 
@@ -204,16 +213,23 @@ class S3StorageBackend(StorageBackend):
             )
             raise
 
-    async def download_file(self, key: str, **kwargs: object) -> BytesIO:
-        """Download file from S3."""
+    async def download_file(self, key: str, **kwargs: object) -> BinaryIO:
+        """Download file from S3 into a spooled file (RAM up to a small cap)."""
         async with self.get_client() as s3_client:
+            file_bytes = tempfile.SpooledTemporaryFile(  # noqa: SIM115
+                max_size=Settings.UPLOAD_SPOOL_MEMORY_BYTES,
+            )
             try:
                 response: dict[
                     str, StreamingBody | datetime | dict | int | str
                 ] = await s3_client.get_object(Bucket=self.bucket_name, Key=key)
-                file_bytes = BytesIO(await response["Body"].read())
+                async for chunk in response["Body"].iter_chunks(
+                    chunk_size=Settings.IO_CHUNK_BYTES,
+                ):
+                    file_bytes.write(chunk)
                 file_bytes.seek(0)
             except ClientError as e:
+                file_bytes.close()
                 raise BaseHTTPException(
                     status_code=404,
                     error="file_not_found",
@@ -228,7 +244,7 @@ class S3StorageBackend(StorageBackend):
         *,
         start: int | None = None,
         end: int | None = None,
-        chunk_size: int = 8192,
+        chunk_size: int = Settings.IO_CHUNK_BYTES,
         **kwargs: object,
     ) -> AsyncGenerator[bytes]:
         """Stream file from S3."""

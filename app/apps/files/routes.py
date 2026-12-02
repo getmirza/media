@@ -4,6 +4,7 @@ import tempfile
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from io import BytesIO
+from pathlib import Path
 from typing import Never
 from urllib.parse import quote
 
@@ -22,6 +23,7 @@ from server.config import Settings
 
 from .errors import StorageNotReadyError
 from .file_manager import file_manager
+from .file_validator import FileValidator
 from .models import FileMetaData
 from .schemas import (
     FileMetaDataCreate,
@@ -72,6 +74,51 @@ async def _buffer_stream_or_none(
     if len(body) < expected_size:
         return None
     return body
+
+
+async def _guarded_stream(
+    stream: AsyncIterator[bytes],
+    *,
+    file: FileMetaData,
+    expected_size: int,
+) -> AsyncIterator[bytes]:
+    """
+    Stream a whole file with a fixed Content-Length and bounded RAM.
+
+    The first chunk is read before the response starts, so a missing or empty
+    object still gets a proper error status. If storage ends early later, the
+    connection is aborted: the client sees an incomplete body, never a short
+    one that looks complete.
+    """
+    first = await anext(stream, None)
+    if not first and expected_size:
+        raise truncated_read(file, expected_size)
+    return _chain_guarded(first, stream, file=file, expected_size=expected_size)
+
+
+async def _chain_guarded(
+    first: bytes | None,
+    stream: AsyncIterator[bytes],
+    *,
+    file: FileMetaData,
+    expected_size: int,
+) -> AsyncIterator[bytes]:
+    sent = 0
+    if first:
+        sent += len(first)
+        yield first
+    async for chunk in stream:
+        sent += len(chunk)
+        yield chunk
+    if sent < expected_size:
+        logging.error(
+            "storage read truncated mid-stream uid=%s key=%s sent=%d expected_size=%d",
+            file.uid,
+            file.key,
+            sent,
+            expected_size,
+        )
+        raise OSError(f"storage read truncated: {sent} of {expected_size} bytes")
 
 
 # Short on purpose: a deleted or un-shared public file must stop being served
@@ -445,7 +492,12 @@ class FilesRouter(usso_routes.AbstractTenantUSSORouter):
             start = None
             end = None
 
-        stream = file_manager.stream_file(file, start=start, end=end, chunk_size=8192)
+        stream = file_manager.stream_file(
+            file,
+            start=start,
+            end=end,
+            chunk_size=Settings.IO_CHUNK_BYTES,
+        )
 
         # Prepare headers
         headers = {
@@ -478,17 +530,14 @@ class FilesRouter(usso_routes.AbstractTenantUSSORouter):
                     headers=headers,
                 )
         else:
-            # Full file response — buffer before setting Content-Length so a
-            # truncated S3 read cannot abort the client mid-body.
+            # Full file response, streamed: RAM stays at one chunk whatever the
+            # file size. The first chunk is checked before the response starts.
             status_code = 200
             headers["Content-Length"] = str(file_size)
-            body = await _buffer_stream_or_none(stream, expected_size=file_size)
-            if body is None:
-                raise truncated_read(file, file_size)
-            return Response(
-                content=body,
-                status_code=status_code,
-                headers=headers,
+            stream = await _guarded_stream(
+                stream,
+                file=file,
+                expected_size=file_size,
             )
 
         return StreamingResponse(
@@ -747,6 +796,15 @@ class FilesRouter(usso_routes.AbstractTenantUSSORouter):
         if mime_type is None:
             mime_type = file.split(";")[0].split(":")[1]
             file = file.split(";")[1]
+        if len(file) > Settings.MAX_UPLOAD_BASE64_MIB * 1024 * 1024 * 4 // 3 + 4:
+            raise BaseHTTPException(
+                status_code=413,
+                error="file_too_large",
+                detail=(
+                    f"base64 uploads are limited to {Settings.MAX_UPLOAD_BASE64_MIB} "
+                    "MiB; use the multipart /upload route"
+                ),
+            )
         file_bytes = BytesIO(base64.b64decode(file))
         uploading_file = UploadFile(file=file_bytes, filename=filename or "file")
         return await self.upload_file(
@@ -767,6 +825,11 @@ class FilesRouter(usso_routes.AbstractTenantUSSORouter):
     ) -> tuple[UploadFile, bool]:
         """Download URL to temp file if large, otherwise keep in memory"""
         use_temp_file = False
+        # Stop a download early once it passes the largest allowed upload.
+        largest_upload = max(
+            FileValidator.max_size_for(kind)
+            for kind in ("video/", "audio/", "image/", "")
+        )
 
         async with (
             httpx.AsyncClient() as client,
@@ -786,7 +849,18 @@ class FilesRouter(usso_routes.AbstractTenantUSSORouter):
                     temp_file_path = temp_file.name
                     if initial_data:
                         temp_file.write(initial_data)
-                    async for chunk in response.aiter_bytes(chunk_size=8192):
+                    written = len(initial_data or b"")
+                    async for chunk in response.aiter_bytes(
+                        chunk_size=Settings.IO_CHUNK_BYTES,
+                    ):
+                        written += len(chunk)
+                        if written > largest_upload:
+                            Path(temp_file_path).unlink(missing_ok=True)
+                            raise BaseHTTPException(
+                                status_code=413,
+                                error="file_too_large",
+                                detail="File size exceeds the maximum allowed size",
+                            )
                         temp_file.write(chunk)
 
                 # Create UploadFile from temp file
@@ -1020,15 +1094,14 @@ async def download_file_endpoint(
 
         return RedirectResponse(presigned_url, headers=NO_STORE)
 
-    body = await _buffer_stream_or_none(
-        file_manager.stream_file(file),
+    stream = await _guarded_stream(
+        file_manager.stream_file(file, chunk_size=Settings.IO_CHUNK_BYTES),
+        file=file,
         expected_size=file.size,
     )
-    if body is None:
-        raise truncated_read(file, file.size)
 
-    return Response(
-        content=body,
+    return StreamingResponse(
+        stream,
         media_type=file.content_type,
         headers={
             "Content-Disposition": (
